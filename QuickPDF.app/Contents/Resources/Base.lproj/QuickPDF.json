@@ -9,6 +9,11 @@
       "minHeight": 780,
       "idealHeight": 800
     },
+    "frame:linux": {
+      "minWidth": 860,
+      "minHeight": 880,
+      "idealHeight": 900
+    },
     "padding": {
       "top": 4
     }
@@ -47,7 +52,12 @@
       {
         "type": "HStack",
         "properties": {
-          "spacing": 0
+          "spacing": 0,
+          "padding:linux": {
+            "leading": 6,
+            "trailing": 6,
+            "bottom": 8
+          }
         },
         "children": [
           {
@@ -140,7 +150,8 @@
                 "width": 32,
                 "height": 32
               },
-              "help": "Preview with Quick Look"
+              "help": "Preview with Quick Look",
+              "help:linux": "Open in the default PDF viewer"
             }
           },
           {
@@ -148,6 +159,7 @@
             "id": 104,
             "properties": {
               "systemImage": "finder",
+              "systemImage:linux": "folder",
               "imageScale": "medium",
               "buttonStyle": "plain",
               "actionID": "QuickPDF.reveal.in.finder",
@@ -156,7 +168,8 @@
                 "width": 32,
                 "height": 32
               },
-              "help": "Reveal in Finder"
+              "help": "Reveal in Finder",
+              "help:linux": "Show in folder"
             }
           },
           {
@@ -334,7 +347,7 @@
                     ]
                   },
                   {
-                    "type": "HStack",
+                    "type:macos": "HStack",
                     "properties": {
                       "spacing": 8
                     },

@@ -17,6 +17,11 @@
 # Both are built UNIVERSAL (arm64 + x86_64) to match QuickPDF.app, so nothing is
 # thinned. Codesigning is delegated to codesign_applet.sh.
 #
+# On Linux only qpdf is built, for this machine's architecture: pdfutil needs
+# Apple's PDFKit and Quartz, and Linux applets are not signed. The qpdf build
+# checks the ELF binary itself (machine, shared libraries, glibc floor). Build
+# the applet with AppletBuilder on Linux afterwards to add its Linux executable.
+#
 # The .app bundle is auto-detected from this script's directory.
 
 set -uo pipefail
@@ -28,6 +33,7 @@ DO_BUILD="yes"
 DO_CODESIGN="yes"
 DO_QPDF="no"          # opt-in; also auto-enabled below when no qpdf is embedded yet
 QPDF_VERSION=""       # empty = let the wrapper auto-detect the latest stable qpdf
+QPDF_ENGINE_ARG=""    # empty = the wrapper uses replay when it is installed, else builds sequentially
 
 SCRIPT_DIR="$(cd "$(/usr/bin/dirname "$0")" >/dev/null 2>&1 && pwd)"
 PDFUTIL_REPO="${PDFUTIL_REPO:-}"
@@ -39,14 +45,18 @@ while [ $# -gt 0 ]; do
         --skip-build) DO_BUILD="no" ;;
         --with-qpdf) DO_QPDF="yes" ;;
         --qpdf-version=*) DO_QPDF="yes"; QPDF_VERSION="${1#*=}" ;;
+        --use-replay|--no-replay) QPDF_ENGINE_ARG="$1" ;;
         --identity=*) SIGNING_IDENTITY="${1#*=}" ;;
         --no-codesign) DO_CODESIGN="no" ;;
         --help)
-            echo "Usage: $0 [--with-qpdf] [--qpdf-version=VER] [--pdfutil-repo=PATH] [--skip-build] [--identity=CERT] [--no-codesign]"
+            echo "Usage: $0 [--with-qpdf] [--qpdf-version=VER] [--use-replay|--no-replay] [--pdfutil-repo=PATH] [--skip-build] [--identity=CERT] [--no-codesign]"
             echo
             echo "  --with-qpdf          rebuild the static qpdf via qpdf/build-qpdf-static.sh and embed it"
             echo "                       (slow; auto-enabled when no qpdf is embedded yet)"
             echo "  --qpdf-version=VER   build a specific qpdf version (implies --with-qpdf; default: latest stable)"
+            echo "  --use-replay         build qpdf through replay, installing it into qpdf/tools if missing"
+            echo "  --no-replay          build qpdf sequentially even when replay is installed"
+            echo "                       (default: replay when installed, so unchanged steps are skipped)"
             echo "  --pdfutil-repo=PATH  pdfutil source repo (default: sibling ../pdfutil, or \$PDFUTIL_REPO)"
             echo "  --skip-build         reuse the already-deployed pdfutil binary (does not affect qpdf)"
             echo "  --identity=CERT      codesign identity passed to codesign_applet.sh ('-' = ad-hoc, default)"
@@ -58,6 +68,17 @@ while [ $# -gt 0 ]; do
 done
 
 fail() { echo "${RED}$*${RESET}" >&2; exit 1; }
+
+case "${OSTYPE:-}" in
+    darwin*) SYSTEM=macos ;;
+    *) SYSTEM=linux ;;
+esac
+if [ "$SYSTEM" = "linux" ]; then
+    # Nothing to build or sign besides qpdf; the flags stay accepted so one
+    # command line serves both systems.
+    DO_BUILD="no"
+    DO_CODESIGN="no"
+fi
 
 # A dependency repo is missing: offer to git-clone it into the sibling location and
 # continue. Interactive runs only - without a TTY (CI, piped stdin) this declines
@@ -107,11 +128,32 @@ if [ "$DO_QPDF" != "yes" ] && [ ! -x "$HELPERS_DIR/qpdf" ]; then
     echo "  (no embedded qpdf found - enabling the qpdf build)"
     DO_QPDF="yes"
 fi
+# A qpdf that is there but cannot run - the macOS binary in a tree copied to
+# Linux - is as good as none; without this the run would end at the final
+# version check with a misleading "build/link/sign failure".
+if [ "$DO_QPDF" != "yes" ]; then
+    _existing_qpdf="$("$HELPERS_DIR/qpdf" --version 2>/dev/null | /usr/bin/head -1)"
+    case "$_existing_qpdf" in
+        "qpdf version "*) ;;
+        *)
+            echo "  (the embedded qpdf does not run on this machine - enabling the qpdf build)"
+            DO_QPDF="yes"
+            ;;
+    esac
+fi
 
 echo
-echo "==== Updating $(basename "$APP_BUNDLE") (universal) ===="
+if [ "$SYSTEM" = "macos" ]; then
+    echo "==== Updating $(basename "$APP_BUNDLE") (universal) ===="
+else
+    echo "==== Updating $(basename "$APP_BUNDLE") (Linux, $(/usr/bin/uname -m)) ===="
+fi
 echo "  qpdf     : $([ "$DO_QPDF" = "yes" ] && echo "build via $QPDF_WRAPPER_DIR/build-qpdf-static.sh" || echo "reuse embedded")"
-echo "  pdfutil  : ${PDFUTIL_REPO:-<not located>}"
+if [ "$SYSTEM" = "macos" ]; then
+    echo "  pdfutil  : ${PDFUTIL_REPO:-<not located>}"
+else
+    echo "  pdfutil  : none on Linux (it needs Apple PDFKit and Quartz)"
+fi
 echo "  deploy to: $HELPERS_DIR"
 echo
 
@@ -122,39 +164,47 @@ echo
 # just qpdf (QuickPDF does not use the fix-qdf / zlib-flate side tools).
 if [ "$DO_QPDF" = "yes" ]; then
     [ -x "$QPDF_WRAPPER_DIR/build-qpdf-static.sh" ] || fail "qpdf build wrapper not found at $QPDF_WRAPPER_DIR/build-qpdf-static.sh"
-    _qpdf_args=(--arch=universal)
-    [ -n "$QPDF_VERSION" ] && _qpdf_args+=("--qpdf-version=$QPDF_VERSION")
-    # Force a pristine build. The wrapper reconfigures each dependency in place and
-    # is not re-run-safe: a second build over a prior run's tree fails to link
-    # OpenSSL (stale per-arch objects -> "_FMT_istext" undefined). Remove the
-    # extracted source dirs so every build starts clean, matching the known-good
-    # first-run path; the downloaded *.tar.gz are kept and simply re-extracted, so
-    # this costs a recompile but no re-download.
-    if [ -d "$QPDF_WRAPPER_DIR/sources" ]; then
-        /usr/bin/find "$QPDF_WRAPPER_DIR/sources" -mindepth 1 -maxdepth 1 -type d -exec /bin/rm -rf {} +
+    if [ "$SYSTEM" = "macos" ]; then
+        _qpdf_arch="universal"
+    else
+        _qpdf_arch="$(/usr/bin/uname -m)"
     fi
-    echo "  Building static qpdf (downloads + compiles OpenSSL etc; this takes several minutes)..."
+    _qpdf_args=("--arch=$_qpdf_arch")
+    [ -n "$QPDF_VERSION" ] && _qpdf_args+=("--qpdf-version=$QPDF_VERSION")
+    [ -n "$QPDF_ENGINE_ARG" ] && _qpdf_args+=("$QPDF_ENGINE_ARG")
+    # The build tree is kept between runs: each dependency builds in its own
+    # folder per architecture, so a re-run over an earlier tree is safe, and when
+    # replay is installed its cache skips every step whose inputs are unchanged.
+    # Deleting the extracted sources here would make every step rebuild.
+    echo "  Building static qpdf (downloads + compiles OpenSSL etc; the first build takes several minutes)..."
     ( cd "$QPDF_WRAPPER_DIR" && ./build-qpdf-static.sh "${_qpdf_args[@]}" ) || fail "qpdf build failed"
-    _qpdf_built="$QPDF_WRAPPER_DIR/qpdf-static-universal/bin/qpdf"
+    _qpdf_built="$QPDF_WRAPPER_DIR/qpdf-static-$_qpdf_arch/bin/qpdf"
     [ -x "$_qpdf_built" ] || fail "qpdf build produced no binary at $_qpdf_built"
-    # Confirm the fresh build is universal and self-contained before shipping it.
-    _qarchs="$(/usr/bin/lipo -archs "$_qpdf_built" 2>/dev/null)"
-    case " $_qarchs " in
-        *" arm64 "*) case " $_qarchs " in *" x86_64 "*) ;; *) fail "qpdf is not universal (archs: $_qarchs)" ;; esac ;;
-        *) fail "qpdf is not universal (archs: $_qarchs)" ;;
-    esac
-    if /usr/bin/otool -L "$_qpdf_built" | /usr/bin/grep -v "^$_qpdf_built" | /usr/bin/grep -qE '(libz|libjpeg|libssl|libcrypto)\.dylib'; then
-        fail "qpdf links dependency dylibs - static build is not self-contained."
+    if [ "$SYSTEM" = "macos" ]; then
+        # Confirm the fresh build is universal and self-contained before shipping it.
+        _qarchs="$(/usr/bin/lipo -archs "$_qpdf_built" 2>/dev/null)"
+        case " $_qarchs " in
+            *" arm64 "*) case " $_qarchs " in *" x86_64 "*) ;; *) fail "qpdf is not universal (archs: $_qarchs)" ;; esac ;;
+            *) fail "qpdf is not universal (archs: $_qarchs)" ;;
+        esac
+        if /usr/bin/otool -L "$_qpdf_built" | /usr/bin/grep -v "^$_qpdf_built" | /usr/bin/grep -qE '(libz|libjpeg|libssl|libcrypto)\.dylib'; then
+            fail "qpdf links dependency dylibs - static build is not self-contained."
+        fi
+    else
+        # The build's smoke tests already checked the ELF machine, the shared
+        # libraries and the glibc floor, and failed the build otherwise.
+        _qarchs="$_qpdf_arch"
     fi
     /bin/mkdir -p "$HELPERS_DIR" || fail "Could not create $HELPERS_DIR"
     /bin/cp -f "$_qpdf_built" "$HELPERS_DIR/qpdf" || fail "Could not copy qpdf"
     /bin/chmod +x "$HELPERS_DIR/qpdf"
-    echo "  ${GREEN}Built${RESET} qpdf (universal: $_qarchs; $("$HELPERS_DIR/qpdf" --version 2>/dev/null | /usr/bin/head -1))"
+    echo "  ${GREEN}Built${RESET} qpdf ($_qarchs; $("$HELPERS_DIR/qpdf" --version 2>/dev/null | /usr/bin/head -1))"
 
-    # Attribution for the libraries statically linked into qpdf. Their license texts
-    # come from the wrapper's extracted sources (present after a build); copy them
-    # beside qpdf in Contents/Helpers so the credit in Credits.rtf points at real
-    # files. Pick the newest matching tree in case sources/ holds more than one version.
+    # Attribution for qpdf (LICENSE.txt, NOTICE.md) and the libraries statically
+    # linked into it. The texts come from the wrapper's extracted sources (present
+    # after a build); copy them beside qpdf in Contents/Helpers so the credit in
+    # Credits.md points at real files. Pick the newest matching tree in case
+    # sources/ holds more than one version.
     _srcdir="$QPDF_WRAPPER_DIR/sources"
     _embed_dep_license() {   # $1 = license glob, $2 = destination basename
         local _m; _m="$(/bin/ls -t $1 2>/dev/null | /usr/bin/head -1)"
@@ -165,6 +215,8 @@ if [ "$DO_QPDF" = "yes" ]; then
             echo "${YELLOW}  WARNING: no license file for $2 (looked for $1)${RESET}"
         fi
     }
+    _embed_dep_license "$_srcdir/qpdf-*/LICENSE.txt"       "LICENSE.txt"
+    _embed_dep_license "$_srcdir/qpdf-*/NOTICE.md"         "NOTICE.md"
     _embed_dep_license "$_srcdir/zlib-*/LICENSE"           "zlib.LICENSE"
     _embed_dep_license "$_srcdir/libjpeg-turbo-*/LICENSE.md" "libjpeg-turbo.LICENSE"
     _embed_dep_license "$_srcdir/openssl-*/LICENSE.txt"    "openssl.LICENSE"
@@ -196,7 +248,14 @@ if [ "$DO_BUILD" = "yes" ]; then
     /bin/rm -f "$HELPERS_DIR/pdfreduce"   # retire the old helper on upgrade
     echo "  ${GREEN}Built${RESET} pdfutil (universal: $_archs)"
 fi
-[ -x "$HELPERS_DIR/pdfutil" ] || fail "No pdfutil at $HELPERS_DIR/pdfutil (build first, or drop --skip-build)."
+[ "$SYSTEM" = "linux" ] || [ -x "$HELPERS_DIR/pdfutil" ] || fail "No pdfutil at $HELPERS_DIR/pdfutil (build first, or drop --skip-build)."
+if [ "$SYSTEM" = "linux" ] && [ -e "$HELPERS_DIR/pdfutil" ]; then
+    # A macOS pdfutil left in a tree copied from a Mac: it cannot run here and
+    # the Linux handlers never call it, so it does not ship.
+    /bin/rm -f "$HELPERS_DIR/pdfutil" "$HELPERS_DIR/pdfutil.LICENSE" \
+        || fail "Could not remove the macOS pdfutil from $HELPERS_DIR"
+    echo "  removed the macOS pdfutil (not used on Linux)"
+fi
 
 # Sweep Finder droppings out of Helpers before signing.
 /usr/bin/find "$HELPERS_DIR" -name ".DS_Store" -delete 2>/dev/null
@@ -220,20 +279,25 @@ if "$HELPERS_DIR/qpdf" --version 2>/dev/null | /usr/bin/grep -q "^qpdf version "
 else
     fail "qpdf did not report its version - build/link/sign failure."
 fi
-# pdfutil --version prints "pdfutil <ver>" and exits 0; that proves the binary
-# loads (system frameworks linked). Match the output, not just the exit code.
-if "$HELPERS_DIR/pdfutil" --version 2>/dev/null | /usr/bin/grep -q "^pdfutil "; then
-    echo "  ${GREEN}Verify OK${RESET}: pdfutil launches ($("$HELPERS_DIR/pdfutil" --version 2>/dev/null))"
-else
-    fail "pdfutil did not report its version - build/link failure."
-fi
-# The reduce verb is what QuickPDF's Optimize pipeline depends on; confirm it exists.
-if "$HELPERS_DIR/pdfutil" reduce --help 2>&1 | /usr/bin/grep -q -- "--quality"; then
-    echo "  ${GREEN}Verify OK${RESET}: pdfutil reduce verb present"
-else
-    fail "pdfutil has no working 'reduce' verb - wrong/old build?"
+if [ "$SYSTEM" = "macos" ]; then
+    # pdfutil --version prints "pdfutil <ver>" and exits 0; that proves the binary
+    # loads (system frameworks linked). Match the output, not just the exit code.
+    if "$HELPERS_DIR/pdfutil" --version 2>/dev/null | /usr/bin/grep -q "^pdfutil "; then
+        echo "  ${GREEN}Verify OK${RESET}: pdfutil launches ($("$HELPERS_DIR/pdfutil" --version 2>/dev/null))"
+    else
+        fail "pdfutil did not report its version - build/link failure."
+    fi
+    # The reduce verb is what QuickPDF's Optimize pipeline depends on; confirm it exists.
+    if "$HELPERS_DIR/pdfutil" reduce --help 2>&1 | /usr/bin/grep -q -- "--quality"; then
+        echo "  ${GREEN}Verify OK${RESET}: pdfutil reduce verb present"
+    else
+        fail "pdfutil has no working 'reduce' verb - wrong/old build?"
+    fi
 fi
 
 echo
 echo "  ${GREEN}Done.${RESET} $(basename "$APP_BUNDLE") is ready."
+if [ "$SYSTEM" = "linux" ]; then
+    echo "  Next: build the applet with AppletBuilder on this machine (it adds Contents/Linux)."
+fi
 echo

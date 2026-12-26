@@ -1,3 +1,6 @@
 .DS_Store
 sources/
 qpdf-static-*/
+.replay-cache/
+.replay-bootstrap.log
+tools/

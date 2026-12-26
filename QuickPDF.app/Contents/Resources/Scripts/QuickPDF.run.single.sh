@@ -68,8 +68,8 @@ if [ $exit_code -eq 0 ] || [ $exit_code -eq 3 ]; then
     /bin/chmod 644 "$tmp_out"
     /bin/mv -f "$tmp_out" "$output_file"
 
-    orig_size="$(/usr/bin/stat -f %z "$input_file")"
-    new_size="$(/usr/bin/stat -f %z "$output_file")"
+    orig_size="$(file_size "$input_file")"
+    new_size="$(file_size "$output_file")"
 
     if [ $exit_code -eq 3 ]; then
         warn_note="

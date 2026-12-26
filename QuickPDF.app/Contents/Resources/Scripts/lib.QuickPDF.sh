@@ -4,8 +4,29 @@
 # Embedded qpdf binary
 QPDF="$OMC_APP_BUNDLE_PATH/Contents/Helpers/qpdf"
 # Embedded pdfutil binary; its `reduce` verb does Quartz image recompression /
-# downsampling (formerly the standalone pdfreduce helper).
+# downsampling (formerly the standalone pdfreduce helper). macOS only: pdfutil is
+# built on Apple's PDFKit and Quartz, so the Linux bundle has no pdfutil.
 PDFUTIL="$OMC_APP_BUNDLE_PATH/Contents/Helpers/pdfutil"
+
+# Which system the handlers run on. They run under bash on both, which sets
+# OSTYPE. On Linux there is no pdfutil: Optimize recompresses images with qpdf's
+# own image optimizer, cannot downsample (the window disables that toggle there),
+# and no step redraws pages, so nothing has to warn about lost structure.
+case "${OSTYPE:-}" in
+    darwin*) QUICKPDF_SYSTEM=macos ;;
+    *) QUICKPDF_SYSTEM=linux ;;
+esac
+
+# Echo the size of a file in bytes, or nothing when it cannot be read. BSD stat
+# spells the format -f %z, GNU stat -c %s.
+# Arguments: path
+file_size() {
+    if [ "$QUICKPDF_SYSTEM" = "macos" ]; then
+        /usr/bin/stat -f %z "$1" 2>/dev/null
+    else
+        /usr/bin/stat -c %s "$1" 2>/dev/null
+    fi
+}
 
 # Control IDs
 TABLE_ID=10
@@ -126,6 +147,9 @@ dialog_tool="$OMC_OMC_SUPPORT_PATH/omc_dialog_control"
 next_cmd="$OMC_OMC_SUPPORT_PATH/omc_next_command"
 alert_tool="$OMC_OMC_SUPPORT_PATH/alert"
 pasteboard_tool="$OMC_OMC_SUPPORT_PATH/pasteboard"
+# The engine's open tool: /usr/bin/open on macOS, the desktop's default
+# application on Linux; -R shows the file in its folder.
+open_tool="$OMC_OMC_SUPPORT_PATH/open"
 window_uuid="$OMC_ACTIONUI_WINDOW_UUID"
 
 # Private pasteboard key: hands off the Open panel selection to the new
@@ -258,7 +282,7 @@ apply_file_selection() {
     "$dialog_tool" "$window_uuid" ${INFO_BUTTON_ID} omc_enable
 
     if [ -e "$selected_path" ]; then
-        local size="$(/usr/bin/stat -f %z "$selected_path" 2>/dev/null)"
+        local size="$(file_size "$selected_path")"
         local pages="$("$QPDF" --show-npages "$selected_path" 2>/dev/null)"
         local encrypted="No"
         if "$QPDF" --is-encrypted "$selected_path" 2>/dev/null; then
@@ -465,8 +489,12 @@ clamp_dpi() {
 # run, which is after the destination has been chosen. Warning on the settings
 # rather than the outcome is the only version that can happen before the user
 # commits to a location.
+#
+# On Linux the image stage is qpdf's --optimize-images alone, which keeps the
+# structure, so nothing redraws there.
 optimize_redraws() {
-    [ "$(current_operation)" = "optimize" ] && [ "$OMC_ACTIONUI_VIEW_72_VALUE" = "true" ]
+    [ "$QUICKPDF_SYSTEM" = "macos" ] && [ "$(current_operation)" = "optimize" ] \
+        && [ "$OMC_ACTIONUI_VIEW_72_VALUE" = "true" ]
 }
 
 # Echo the operation tag currently selected, defaulting to the picker's first
@@ -553,7 +581,8 @@ build_qpdf_args() {
             # Image recompression is handled by pdfutil's reduce verb (Quartz
             # image filter) as a first stage, not qpdf: qpdf cannot downsample
             # and silently skips ICC/JPEG images. optimize_file runs it, then
-            # the qpdf structural pass built above.
+            # the qpdf structural pass built above. On Linux, where there is no
+            # pdfutil, optimize_file gives the images to qpdf instead.
             if [ "$OMC_ACTIONUI_VIEW_72_VALUE" = "true" ]; then
                 QPDF_RECOMPRESS_IMAGES=1
                 QPDF_JPEG_QUALITY=$(clamp_quality "$OMC_ACTIONUI_VIEW_73_VALUE" 85)
@@ -712,13 +741,21 @@ run_qpdf() {
 #
 # Arguments: original path, reduced path
 image_stage_helped() {
-    local before="$(/usr/bin/stat -f %z "$1" 2>/dev/null)"
-    local after="$(/usr/bin/stat -f %z "$2" 2>/dev/null)"
+    local before="$(file_size "$1")"
+    local after="$(file_size "$2")"
     [ -n "$before" ] && [ -n "$after" ] || return 1
     # A 0-byte result means the run produced nothing usable, not a perfect
     # compression; mktemp pre-creates the file, so this is reachable.
     [ "$after" -gt 0 ] || return 1
     [ "$after" -lt "$before" ]
+}
+
+# Add qpdf's image optimizer to the structural pass, at the chosen JPEG quality;
+# images under 64 pixels a side are left alone. Mutates QPDF_ARGS, so call it
+# only inside optimize_file's command substitution.
+add_qpdf_image_optimizer() {
+    QPDF_ARGS+=(--optimize-images "--jpeg-quality=$QPDF_JPEG_QUALITY" \
+                --oi-min-width=64 --oi-min-height=64)
 }
 
 # Full optimize pipeline for one file: an optional pdfutil reduce image stage
@@ -734,7 +771,12 @@ optimize_file() {
     local work_dir="$(/usr/bin/dirname "$final_out")"
     local src="$input" reduced=""
 
-    if [ "$QPDF_RECOMPRESS_IMAGES" = "1" ]; then
+    if [ "$QPDF_RECOMPRESS_IMAGES" = "1" ] && [ "$QUICKPDF_SYSTEM" = "linux" ]; then
+        # Linux has no pdfutil, so qpdf's own image optimizer is the image
+        # stage. It never downsamples, which is why the window disables that
+        # toggle on Linux; the toggle's value is ignored here.
+        add_qpdf_image_optimizer
+    elif [ "$QPDF_RECOMPRESS_IMAGES" = "1" ]; then
         reduced="$(/usr/bin/mktemp "$work_dir/.quickpdf.XXXXXX")"
         # pdfutil reduce edits in place by default and takes the output via -o;
         # mktemp pre-created $reduced (0 bytes) so --force is needed to overwrite it.
@@ -767,8 +809,7 @@ optimize_file() {
             # the extra flags do not leak into the next file of a batch.
             /bin/rm -f "$reduced"
             reduced=""
-            QPDF_ARGS+=(--optimize-images "--jpeg-quality=$QPDF_JPEG_QUALITY" \
-                        --oi-min-width=64 --oi-min-height=64)
+            add_qpdf_image_optimizer
         fi
     fi
 

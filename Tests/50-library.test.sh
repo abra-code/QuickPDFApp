@@ -277,12 +277,21 @@ for a in "$@"; do last="$a"; done
 cp "$QPDF_STUB_SOURCE" "$last"
 STUB
 
-/bin/chmod +x "$_stubs/pdfutil-noop" "$_stubs/pdfutil-shrink" "$_stubs/qpdf-record"
+# A pdfutil that notes it was run, then declines like pdfutil-noop. The Linux
+# image stage must never reach it.
+cat > "$_stubs/pdfutil-record" <<'STUB'
+#!/bin/sh
+printf 'ran\n' > "$PDFUTIL_RAN_LOG"
+exec "$(dirname "$0")/pdfutil-noop" "$@"
+STUB
+
+/bin/chmod +x "$_stubs/pdfutil-noop" "$_stubs/pdfutil-shrink" "$_stubs/qpdf-record" \
+    "$_stubs/pdfutil-record"
 # A stub that is not executable never runs, and every assertion below then reads
 # an argument log that was never written - an absent file, not a wrong one, so
 # the negative checks would pass on emptiness.
 _not_executable=""
-for _stub in pdfutil-noop pdfutil-shrink qpdf-record; do
+for _stub in pdfutil-noop pdfutil-shrink qpdf-record pdfutil-record; do
     [ -x "$_stubs/$_stub" ] || _not_executable="${_not_executable:+$_not_executable }$_stub"
 done
 check "every engine stub is executable" "" "$_not_executable"
@@ -294,11 +303,16 @@ export QPDF_STUB_SOURCE="$text_pdf"
 # for. The library resolves QPDF and PDFUTIL from the bundle when it is sourced,
 # so they are reassigned inside the same subshell, after the source and before
 # the call.
-optimize_with_stubs() { # <pdfutil-stub> <output>
+#
+# The optional third argument overrides the library's QUICKPDF_SYSTEM, so the
+# Linux branch (no pdfutil) runs here on macOS too.
+optimize_with_stubs() { # <pdfutil-stub> <output> [macos|linux]
     export OMCTEST_STUB_PDFUTIL="$1" OMCTEST_STUB_QPDF="$_stubs/qpdf-record"
     export OMCTEST_STUB_IN="$scan_pdf" OMCTEST_STUB_OUT="$2"
+    export OMCTEST_STUB_SYSTEM="${3:-}"
     : > "$QPDF_ARGS_LOG"
     quickpdf_eval '
+        if [ -n "$OMCTEST_STUB_SYSTEM" ]; then QUICKPDF_SYSTEM="$OMCTEST_STUB_SYSTEM"; fi
         QPDF="$OMCTEST_STUB_QPDF"
         PDFUTIL="$OMCTEST_STUB_PDFUTIL"
         build_qpdf_args optimize >/dev/null 2>&1
@@ -334,6 +348,40 @@ _args="$(optimize_with_stubs "$_stubs/pdfutil-noop" "$OMCTEST_WORK/fallback-nost
 check "the structural pass ran with no image stage" "yes" \
     "$(contains "$_args" "--compress-streams")"
 check "no image stage means no fallback" "no" "$(contains "$_args" "--optimize-images")"
+
+# --------------------------------------------------------------------------
+section "on Linux the image stage is qpdf's alone"
+# --------------------------------------------------------------------------
+# Linux has no pdfutil, so optimize_file hands the images straight to qpdf's
+# own optimizer and must never try to run pdfutil. The branch is forced here, so
+# macOS runs cover it too.
+export PDFUTIL_RAN_LOG="$OMCTEST_WORK/pdfutil-ran.log"
+pdfutil_ran() { # -> yes | no
+    [ -s "$PDFUTIL_RAN_LOG" ] && echo yes || echo no
+}
+
+reset_document
+omc_control "$OPT_RECOMPRESS_IMAGES_ID" "true"
+omc_control "$OPT_JPEG_QUALITY_ID" 60
+# The positive control: on macOS the same settings do reach pdfutil, so the
+# Linux "no" below is not the stub failing to record.
+: > "$PDFUTIL_RAN_LOG"
+optimize_with_stubs "$_stubs/pdfutil-record" "$OMCTEST_WORK/system-macos.pdf" macos >/dev/null
+check "on macOS the image stage runs pdfutil" "yes" "$(pdfutil_ran)"
+
+: > "$PDFUTIL_RAN_LOG"
+_args="$(optimize_with_stubs "$_stubs/pdfutil-record" "$OMCTEST_WORK/system-linux.pdf" linux)"
+check "on Linux pdfutil is never run"               "no"  "$(pdfutil_ran)"
+check "qpdf optimizes the images instead"           "yes" "$(contains "$_args" "--optimize-images")"
+check "at the quality the panel asked for"          "yes" "$(contains "$_args" "--jpeg-quality=60")"
+check "and the structural pass is the same one run" "yes" "$(contains "$_args" "--compress-streams")"
+
+omc_control "$OPT_RECOMPRESS_IMAGES_ID" "false"
+: > "$PDFUTIL_RAN_LOG"
+_args="$(optimize_with_stubs "$_stubs/pdfutil-record" "$OMCTEST_WORK/system-linux-off.pdf" linux)"
+check "with recompression off, the structural pass still runs" "yes" \
+    "$(contains "$_args" "--compress-streams")"
+check "and qpdf is not asked to optimize images" "no" "$(contains "$_args" "--optimize-images")"
 
 # --------------------------------------------------------------------------
 section "a file qpdf cannot linearize keeps its optimize"
@@ -713,5 +761,19 @@ for _op in encrypt optimize flatten; do
     fi
 done
 check "and the loop that says so can still see one" "optimize" "$_control_warns"
+
+# On Linux the image stage is qpdf's --optimize-images, which keeps the
+# structure, so nothing redraws and the pre-flight never asks.
+omc_control "$OPERATION_PICKER_ID" optimize
+omc_control "$OPT_RECOMPRESS_IMAGES_ID" "true"
+check "on Linux, optimize with recompression on does not redraw" "no" \
+    "$(quickpdf_eval 'QUICKPDF_SYSTEM=linux; optimize_redraws' && echo yes || echo no)"
+
+# --------------------------------------------------------------------------
+section "file_size reads the size in bytes"
+# --------------------------------------------------------------------------
+printf '12345' > "$OMCTEST_WORK/five-bytes"
+check "a five-byte file"         "5" "$(quickpdf_call file_size "$OMCTEST_WORK/five-bytes")"
+check "a missing file is empty"  ""  "$(quickpdf_call file_size "$OMCTEST_WORK/no-such-file")"
 
 omctest_end

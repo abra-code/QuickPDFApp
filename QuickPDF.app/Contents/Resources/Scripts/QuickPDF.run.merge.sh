@@ -56,7 +56,7 @@ exit_code=$?
 if [ $exit_code -eq 0 ] || [ $exit_code -eq 3 ]; then
     /bin/chmod 644 "$tmp_out"
     /bin/mv -f "$tmp_out" "$output_file"
-    new_size="$(/usr/bin/stat -f %z "$output_file")"
+    new_size="$(file_size "$output_file")"
     pages="$("$QPDF" --show-npages "$output_file" 2>/dev/null)"
     warn_note=""
     [ $exit_code -eq 3 ] && warn_note="

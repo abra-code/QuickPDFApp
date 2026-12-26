@@ -1,9 +1,9 @@
 # QuickPDF
 ![QuickPDF Icon](Icon/QuickPDF-macOS-256x256@1x.png)
 
-A native macOS utility for everyday PDF tasks — optimize, split, merge, extract, rotate, encrypt, decrypt, repair, strip metadata, and flatten — driven by the [qpdf](https://github.com/qpdf/qpdf) engine with a Quartz-based image reducer for scanned documents. QuickPDF processes one file or a whole batch of files and folders in a single pass.
+A native macOS and Linux utility for everyday PDF tasks — optimize, split, merge, extract, rotate, encrypt, decrypt, repair, strip metadata, and flatten — driven by the [qpdf](https://github.com/qpdf/qpdf) engine with a Quartz-based image reducer for scanned documents on macOS. QuickPDF processes one file or a whole batch of files and folders in a single pass.
 
-**Requires macOS 14.6 (Sonoma) or later.**
+**Requires macOS 14.6 (Sonoma) or later, or Linux (Debian 13, Ubuntu 26.04, Fedora 45) with Command Workshop 6.** See [Linux](#linux) for what differs there.
 
 ---
 
@@ -20,6 +20,7 @@ Most operations are 1-in / 1-out transforms applied to every file in the list, w
 | Requirement | Notes |
 |---|---|
 | macOS 14.6+ | Sonoma minimum |
+| Linux | Debian 13, Ubuntu 26.04 or Fedora 45, with the Command Workshop 6 runtime installed |
 | No external dependencies | The qpdf and pdfutil engines are bundled in `Contents/Helpers/`; nothing to install |
 
 ---
@@ -69,6 +70,26 @@ The bundled binaries are not committed to the repository (`Contents/Helpers/` is
 ```
 
 pdfutil is built from a sibling `../pdfutil` checkout (the script offers to clone it if missing) with its own `build.sh` (plain `swiftc`, system frameworks only). qpdf is built statically — no dylib dependencies — by the vendored wrapper in [`qpdf/`](qpdf/), which downloads and compiles zlib, libjpeg-turbo, OpenSSL, and qpdf itself. The qpdf build is opt-in via `--with-qpdf` (slow) but auto-enabled on a fresh checkout when no qpdf is embedded yet. See `./update_quickpdf.sh --help` for all options.
+
+---
+
+## Linux
+
+The same applet runs on Linux, with these differences:
+
+- **No pdfutil.** pdfutil is built on Apple's PDFKit and Quartz, so the Linux bundle has only qpdf. With "Recompress images" on, Optimize gives the images to qpdf's own image optimizer (`--optimize-images` at the chosen JPEG quality). It keeps the document's structure, so Optimize never asks about lost outlines or form fields there.
+- **No downsampling.** qpdf cannot downsample images, so the Linux window leaves out the "Downsample images over N DPI" row.
+- **Preview** opens the file in the desktop's default PDF viewer instead of a Quick Look window, and **Show in folder** opens the file manager.
+
+To build it on a Linux machine:
+
+```bash
+./update_quickpdf.sh                 # builds the static qpdf for this machine (no pdfutil, no signing)
+```
+
+Then build the applet with AppletBuilder on that machine, which adds the Linux executable (`Contents/Linux`). The qpdf build needs a C and C++ compiler, cmake, make, perl and curl; it links zlib, libjpeg-turbo and OpenSSL statically and checks that the binary needs glibc 2.41 (Debian 13) or older.
+
+The test suite (`Tests/`) runs on macOS: it uses pdfutil and generates its fixtures with Quartz. The Linux branches of the library are covered there by forcing them (`50-library.test.sh`, "on Linux the image stage is qpdf's alone").
 
 ---
 
@@ -124,7 +145,7 @@ either is noticed instead of silently absorbed:
 
 ## Architecture
 
-QuickPDF is an OMC 5.1 applet. The OMC framework handles the app lifecycle, the operation window, file/folder dialogs, drag-and-drop, and Quick Look. The UI is defined declaratively in `QuickPDF.json` (and `QuickPDFQuickLook.json` for the preview window) in ActionUI format. All business logic runs as shell scripts in `Contents/Resources/Scripts/`, with shared functions and control-ID constants in `lib.QuickPDF.sh`.
+QuickPDF is a [Command Workshop](https://github.com/abra-code/OMC) 6 applet (formerly OMC). The Command Engine handles the app lifecycle, the operation window, file/folder dialogs, drag-and-drop, and Quick Look. The UI is defined declaratively in `QuickPDF.json` (and `QuickPDFQuickLook.json` for the preview window) in ActionUI format. All business logic runs as shell scripts in `Contents/Resources/Scripts/`, with shared functions and control-ID constants in `lib.QuickPDF.sh`.
 
 Command routing is declared in `Contents/Resources/Command.json`: adding files, selection changes, running a single file (`QuickPDF.run.single.sh`), running a batch to a folder (`QuickPDF.run.batch.sh`), and merging (`QuickPDF.run.merge.sh`). `build_qpdf_args` in `lib.QuickPDF.sh` translates the current UI state into qpdf arguments for the selected operation.
 

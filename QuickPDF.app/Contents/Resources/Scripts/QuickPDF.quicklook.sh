@@ -12,6 +12,12 @@ QL_PB_KEY="QUICKPDF_QUICKLOOK_PATH"
 selected_path="$OMC_ACTIONUI_TABLE_10_COLUMN_2_VALUE"
 
 if [ -n "$selected_path" ] && [ -e "$selected_path" ]; then
+    if [ "$QUICKPDF_SYSTEM" = "linux" ]; then
+        # ActionUI's QuickLook element has no Linux renderer, so the preview is
+        # the desktop's default PDF viewer there.
+        "$open_tool" "$selected_path"
+        exit 0
+    fi
     "$pasteboard_tool" "$QL_PB_KEY" put "$selected_path"
     "$next_cmd" "$OMC_CURRENT_COMMAND_GUID" "QuickPDF.quicklook.window"
 else

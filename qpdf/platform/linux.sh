@@ -68,6 +68,32 @@ plat_file_size() { # <file>
     /usr/bin/stat -c %s "$1" 2>/dev/null
 }
 
+# Appended to "no replay installed" messages: how to get one. replay_bootstrap.sh
+# installs replay on macOS only.
+plat_replay_install_hint() {
+    echo "; build one with build-linux.sh in a clone of https://github.com/abra-code/replay"
+}
+
+# Extra arguments a replay step that checks the binary is handed: the floor it
+# checks against.
+plat_floor_task_args() {
+    echo "--glibc-floor=$GLIBC_FLOOR"
+}
+
+# The compiler files a toolchain upgrade changes, one per line, for replay to
+# declare as inputs of every compiling step: what /usr/bin/cc and /usr/bin/c++
+# resolve to (Debian's alternatives point them at the versioned gcc and g++).
+plat_toolchain_inputs() {
+    local _tool
+    local _real
+    for _tool in /usr/bin/cc /usr/bin/c++; do
+        _real="$(/usr/bin/readlink -f "$_tool" 2>/dev/null)"
+        if [[ -n "$_real" && -f "$_real" ]]; then
+            echo "$_real"
+        fi
+    done
+}
+
 plat_glibc_floor_option() { # <value>
     if ! [[ "$1" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
         echo "❌ Error: --glibc-floor must be a version such as 2.41, not \"$1\""

@@ -110,8 +110,8 @@ for file_path in "${files[@]}"; do
         # mktemp creates 0600 files - give the result normal permissions
         /bin/chmod 644 "$tmp_out"
         /bin/mv -f "$tmp_out" "$output_file"
-        orig_size="$(/usr/bin/stat -f %z "$file_path")"
-        new_size="$(/usr/bin/stat -f %z "$output_file")"
+        orig_size="$(file_size "$file_path")"
+        new_size="$(file_size "$output_file")"
         if [ $exit_code -eq 3 ]; then
             warn_count=$((warn_count + 1))
             # One line of what the warning actually was, the same shape as the

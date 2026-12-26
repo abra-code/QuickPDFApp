@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="face-fill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#3d3d3d" />
+      <stop offset="1" stop-color="#000000" />
+    </linearGradient>
+    <linearGradient id="side-fill" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#000000" />
+      <stop offset="1" stop-color="#000000" />
+    </linearGradient>
+    <linearGradient id="layer-1-gradient-1" gradientUnits="userSpaceOnUse" x1="384.005" y1="0" x2="384.005" y2="765.42698" gradientTransform="translate(-0.005, 0)">
+      <stop offset="0" stop-color="#fe686b" />
+      <stop offset="1" stop-color="#fe383c" />
+    </linearGradient>
+    <linearGradient id="layer-2-gradient-1" gradientUnits="userSpaceOnUse" x1="384" y1="460.8" x2="384" y2="768">
+      <stop offset="0" stop-color="#ffffff" />
+      <stop offset="1" stop-color="#e6e6e6" />
+    </linearGradient>
+    <linearGradient id="fade-1-paint" gradientUnits="userSpaceOnUse" x1="0" y1="64.8" x2="0" y2="936">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="1" />
+      <stop offset="0.1" stop-color="#ffffff" stop-opacity="0.995328" />
+      <stop offset="0.2" stop-color="#ffffff" stop-opacity="0.981824" />
+      <stop offset="0.3" stop-color="#ffffff" stop-opacity="0.960256" />
+      <stop offset="0.4" stop-color="#ffffff" stop-opacity="0.931392" />
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0.896" />
+      <stop offset="0.6" stop-color="#ffffff" stop-opacity="0.854848" />
+      <stop offset="0.7" stop-color="#ffffff" stop-opacity="0.808704" />
+      <stop offset="0.8" stop-color="#ffffff" stop-opacity="0.758336" />
+      <stop offset="0.9" stop-color="#ffffff" stop-opacity="0.704512" />
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.648" />
+    </linearGradient>
+    <mask id="fade-1" maskUnits="userSpaceOnUse" x="-64" y="-64" width="1152" height="1152">
+      <rect x="-64" y="-64" width="1152" height="1152" fill="url(#fade-1-paint)" />
+    </mask>
+  </defs>
+  <rect id="tile-side" x="40" y="56" width="944" height="944" rx="189" fill="url(#side-fill)" />
+  <rect id="tile-face" x="40" y="24" width="944" height="944" rx="189" fill="url(#face-fill)" />
+  <g id="layers" transform="translate(40, 24) scale(0.921875)">
+    <g id="group-1" mask="url(#fade-1)" opacity="0.999">
+      <g id="layer-1" transform="translate(204.8, 64.8) scale(0.8)">
+        <path d="M 627.77 673.19 Q 641.76 696.18 638.08 715.26 Q 634.41 734.34 619.67 747.28 Q 604.94 760.22 584.63 764.11 Q 564.32 768.00 544.21 760.40 Q 524.11 752.79 510.56 731.03 L 450.14 633.40 Q 440.50 617.87 424.36 610.50 Q 408.22 603.13 383.17 603.13 L 488.61 563.27 Q 526.82 563.27 551.82 576.76 Q 576.83 590.26 596.03 621.90 Z M 384.00 603.13 Q 296.61 603.13 230.36 565.40 Q 164.12 527.67 127.50 459.65 Q 90.87 391.63 90.87 301.15 Q 90.87 232.67 111.77 177.30 Q 132.67 121.93 171.37 82.32 Q 210.07 42.72 264.10 21.36 Q 318.14 0.00 384.00 0.00 Q 472.22 0.00 538.05 37.32 Q 603.88 74.64 640.50 142.24 Q 677.13 209.84 677.13 300.71 Q 677.13 369.19 656.22 424.78 Q 635.32 480.37 596.62 520.39 Q 557.92 560.41 503.89 581.77 Q 449.86 603.13 384.00 603.13 Z M 384.00 484.61 Q 430.43 484.61 463.04 462.68 Q 495.66 440.75 513.23 399.58 Q 530.80 358.40 530.80 301.15 Q 530.80 214.61 492.13 166.57 Q 453.46 118.52 384.00 118.52 Q 338.40 118.52 305.37 140.04 Q 272.34 161.55 254.77 202.31 Q 237.20 243.07 237.20 301.15 Q 237.20 387.65 276.08 436.13 Q 314.96 484.61 384.00 484.61 Z" transform="translate(0.005, 0)" fill="url(#layer-1-gradient-1)" />
+      </g>
+      <g id="layer-2" transform="translate(148, 168)">
+        <path d="M 645.12 552.96 L 645.12 583.68 L 691.20 583.68 Q 710.40 583.68 723.84 597.12 Q 737.28 610.56 737.28 629.76 Q 737.28 648.96 723.84 662.40 Q 710.40 675.84 691.20 675.84 L 691.20 675.84 L 645.12 675.84 L 645.12 721.92 Q 645.12 741.12 631.68 754.56 Q 618.24 768.00 599.04 768.00 Q 579.84 768.00 566.40 754.56 Q 552.96 741.12 552.96 721.92 L 552.96 721.92 L 552.96 506.88 Q 552.96 487.68 566.40 474.24 Q 579.84 460.80 599.04 460.80 L 599.04 460.80 L 721.92 460.80 Q 741.12 460.80 754.56 474.24 Q 768.00 487.68 768.00 506.88 Q 768.00 526.08 754.56 539.52 Q 741.12 552.96 721.92 552.96 L 721.92 552.96 Z M 230.40 583.68 Q 230.40 634.56 194.40 670.56 Q 158.40 706.56 107.52 706.56 L 107.52 706.56 L 92.16 706.56 L 92.16 721.92 Q 92.16 741.12 78.72 754.56 Q 65.28 768.00 46.08 768.00 Q 26.88 768.00 13.44 754.56 Q 0.00 741.12 0.00 721.92 L 0.00 721.92 L 0.00 506.88 Q 0.00 487.68 13.44 474.24 Q 26.88 460.80 46.08 460.80 L 46.08 460.80 L 107.52 460.80 Q 158.40 460.80 194.40 496.80 Q 230.40 532.80 230.40 583.68 Z M 138.24 583.68 Q 138.24 571.20 129.12 562.08 Q 120.00 552.96 107.52 552.96 L 107.52 552.96 L 92.16 552.96 L 92.16 614.40 L 107.52 614.40 Q 120.00 614.40 129.12 605.28 Q 138.24 596.16 138.24 583.68 Z M 522.24 614.40 Q 522.24 677.76 477.12 722.88 Q 432.00 768.00 368.64 768.00 L 368.64 768.00 L 307.20 768.00 Q 288.00 768.00 274.56 754.56 Q 261.12 741.12 261.12 721.92 L 261.12 721.92 L 261.12 506.88 Q 261.12 487.68 274.56 474.24 Q 288.00 460.80 307.20 460.80 L 307.20 460.80 L 368.64 460.80 Q 432.00 460.80 477.12 505.92 Q 522.24 551.04 522.24 614.40 Z M 430.08 614.40 Q 430.08 588.48 412.32 570.72 Q 394.56 552.96 368.64 552.96 L 368.64 552.96 L 353.28 552.96 L 353.28 675.84 L 368.64 675.84 Q 394.56 675.84 412.32 658.08 Q 430.08 640.32 430.08 614.40 Z" fill="url(#layer-2-gradient-1)" />
+      </g>
+    </g>
+  </g>
+</svg>

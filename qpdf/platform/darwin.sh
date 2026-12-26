@@ -59,6 +59,29 @@ plat_glibc_floor_option() { # <value> (accepted and ignored: no glibc on macOS)
     return 0
 }
 
+# Appended to "no replay installed" messages: how to get one.
+plat_replay_install_hint() {
+    echo "; --use-replay installs one into ./tools"
+}
+
+# Extra arguments a replay step that checks the binary is handed (none: no
+# glibc floor on macOS, and an unused value would only change the steps' cache
+# identity).
+plat_floor_task_args() {
+    return 0
+}
+
+# The compiler files a toolchain upgrade changes, one per line, for replay to
+# declare as inputs of every compiling step: the real clang behind the
+# /usr/bin/clang stub, which does not change when Xcode does.
+plat_toolchain_inputs() {
+    local _clang
+    _clang="$(/usr/bin/xcrun --find clang 2>/dev/null)"
+    if [[ -n "$_clang" && -f "$_clang" ]]; then
+        echo "$_clang"
+    fi
+}
+
 # --- Rosetta ----------------------------------------------------------------
 # Building an x86_64 slice needs no Rosetta: clang cross-compiles, and the NASM
 # assembler is built for the host. Rosetta only decides whether this host can

@@ -7,6 +7,18 @@
 # Versions default to "auto" (latest stable via GitHub API).
 # What differs between the systems lives in platform/darwin.sh and
 # platform/linux.sh; this script calls only their plat_* functions.
+#
+# Two engines run the same build phases:
+#   - replay (https://github.com/abra-code/replay): the phases become steps of
+#     a generated playlist; replay runs independent steps concurrently (the
+#     arm64 and x86_64 slices of each dependency, the four downloads) and, with
+#     its cache, skips every step whose declared inputs and outputs are
+#     unchanged since the last run. The default when an installed replay (2.2
+#     or newer) is found.
+#   - sequential: the phases one after another in this process. The default
+#     when replay is not installed, or with --no-replay.
+# Every playlist step re-invokes this script with an internal --task=<phase>,
+# so both engines call the very same functions.
 # ================================================
 
 SCRIPT_DIR="$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +26,7 @@ if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/platform/platform.sh" ]]; then
   echo "❌ platform/platform.sh not found beside this script"
   exit 1
 fi
+SCRIPT_PATH="$SCRIPT_DIR/$(/usr/bin/basename -- "${BASH_SOURCE[0]}")"
 source "$SCRIPT_DIR/platform/platform.sh"
 
 ZLIB_VERSION="auto"
@@ -22,6 +35,23 @@ OPENSSL_VERSION="auto"
 QPDF_VERSION="auto"
 NASM_VERSION="auto"
 ARCH="$(plat_default_arch)"
+
+# Engine: auto (replay when installed, else sequential), replay, sequential.
+ENGINE="auto"
+REPLAY_MIN_VERSION="2.2"   # the release that introduced the execution cache
+REPLAY_DRY_RUN=0
+REPLAY_SERIAL=0
+REPLAY_VERBOSE=0
+REPLAY_CACHE_REFRESH=0
+REPLAY_CACHE=1              # --replay-no-cache: replay schedules, but skips nothing
+REPLAY_MAX_TASKS=""         # --replay-jobs=N
+REPLAY_BOOTSTRAP_METHOD=""  # --replay-bootstrap: how replay_bootstrap.sh obtains replay (implies --use-replay)
+
+# Internal, set only on the command line of a playlist step.
+TASK=""
+TASK_SLICE=""
+WORK_DIR=""
+NASM_BIN=""
 
 show_help() {
   cat <<EOF
@@ -37,10 +67,27 @@ Options:
   --glibc-floor=VERSION        Linux only: newest glibc the binary may need (default: 2.41, Debian 13)
   --help                       Show this help message
 
+Build engine (default: replay when replay $REPLAY_MIN_VERSION or newer is installed, else sequential):
+  --use-replay                 Build through replay. macOS: if it is not installed, install it
+                               into ./tools without administrator rights (replay_bootstrap.sh).
+                               Linux: replay must be installed (build-linux.sh in a clone of
+                               https://github.com/abra-code/replay) or named by REPLAY_BIN.
+  --no-replay                  Build sequentially even when replay is installed
+  --replay-dry-run             Print which steps would run (cache HIT/MISS) without building.
+                               Each step is judged on the files there now, so a step after a
+                               MISS (qpdf after an OpenSSL bump) can show HIT and still rebuild.
+  --replay-serial              Run the steps one at a time, in order (readable logs)
+  --replay-verbose             Show each step and its cache decision as it is scheduled
+  --replay-no-cache            Use replay for scheduling only, without skipping unchanged steps
+  --replay-cache-refresh       Re-run every step and rebuild the cache (after editing the playlist structure)
+  --replay-jobs=N              Cap concurrently running steps (default: unbound)
+  --replay-bootstrap=METHOD    How to obtain replay when it is not installed (implies --use-replay):
+                               auto (default), pkg, source, path (path refuses to install)
+
 Examples:
   $0
-  $0 --arch=arm64
   $0 --qpdf-version=12.4.4
+  $0 --replay-dry-run          # what would rebuild?
 EOF
   exit 0
 }
@@ -55,6 +102,20 @@ while [[ $# -gt 0 ]]; do
     --qpdf-version=*)   QPDF_VERSION="${1#*=}" ;;
     --nasm-version=*)   NASM_VERSION="${1#*=}" ;;
     --glibc-floor=*)    plat_glibc_floor_option "${1#*=}" || exit 1 ;;
+    --use-replay)       ENGINE="replay" ;;
+    --no-replay)        ENGINE="sequential" ;;
+    --replay-dry-run)   REPLAY_DRY_RUN=1 ;;
+    --replay-serial)    REPLAY_SERIAL=1 ;;
+    --replay-verbose)   REPLAY_VERBOSE=1 ;;
+    --replay-cache-refresh) REPLAY_CACHE_REFRESH=1 ;;
+    --replay-no-cache)  REPLAY_CACHE=0 ;;
+    --replay-jobs=*)    REPLAY_MAX_TASKS="${1#*=}" ;;
+    --replay-bootstrap=*) REPLAY_BOOTSTRAP_METHOD="${1#*=}" ;;
+    # Internal: one playlist step. Not advertised in --help.
+    --task=*)           TASK="${1#*=}" ;;
+    --slice=*)          TASK_SLICE="${1#*=}" ;;
+    --work-dir=*)       WORK_DIR="${1#*=}" ;;
+    --nasm-bin=*)       NASM_BIN="${1#*=}" ;;
     *)
       echo "Unknown option: $1"
       show_help
@@ -63,7 +124,39 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+fail() {
+  echo "❌ $*"
+  exit 1
+}
+
 plat_validate_arch "$ARCH" || exit 1
+
+# A version goes into download URLs, folder names and, under replay, every
+# step's command line; anything but a plain version is a mistake (a quoting
+# slip once passed several options as one --qpdf-version value).
+for _opt in "zlib:$ZLIB_VERSION" "jpeg:$JPEG_VERSION" "openssl:$OPENSSL_VERSION" \
+            "qpdf:$QPDF_VERSION" "nasm:$NASM_VERSION"; do
+  _value="${_opt#*:}"
+  if [[ "$_value" != "auto" ]] && ! [[ "$_value" =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
+    fail "--${_opt%%:*}-version must be auto or a version such as 1.2.3 (got \"$_value\")"
+  fi
+done
+unset _opt _value
+
+if [[ -n "$REPLAY_MAX_TASKS" ]] && ! [[ "$REPLAY_MAX_TASKS" =~ ^[0-9]+$ ]]; then
+  fail "--replay-jobs must be a number (got \"$REPLAY_MAX_TASKS\")"
+fi
+# Asking how to obtain replay is asking for replay.
+if [[ -n "$REPLAY_BOOTSTRAP_METHOD" ]]; then
+  [[ "$ENGINE" == "sequential" ]] && fail "--no-replay cannot be combined with --replay-bootstrap"
+  ENGINE="replay"
+else
+  REPLAY_BOOTSTRAP_METHOD="auto"
+fi
+case "$REPLAY_BOOTSTRAP_METHOD" in
+  auto|pkg|source|path) ;;
+  *) fail "--replay-bootstrap must be auto, pkg, source or path (got \"$REPLAY_BOOTSTRAP_METHOD\")" ;;
+esac
 
 # The architectures built and linked into the one binary: two for a macOS
 # universal build, one everywhere else. Every dependency is built once per
@@ -79,42 +172,47 @@ for _slice in $SLICES; do
   [[ "$_slice" == "x86_64" ]] && NEEDS_NASM=1
 done
 unset _slice
-if [[ $SLICE_COUNT -eq 0 ]]; then
-  echo "❌ Internal error: no architectures to build for --arch=$ARCH"
-  exit 1
-fi
+[[ $SLICE_COUNT -gt 0 ]] || fail "Internal error: no architectures to build for --arch=$ARCH"
 
-PREFIX="$(pwd)/qpdf-static-$ARCH"
+# Everything lives under the folder the build was started from (a playlist step
+# is handed it as --work-dir, since replay may start it anywhere).
+if [[ -z "$WORK_DIR" ]]; then
+  WORK_DIR="$(pwd)"
+fi
+case "$WORK_DIR" in
+  /*) ;;
+  *) fail "--work-dir must be an absolute path (got \"$WORK_DIR\")" ;;
+esac
+PREFIX="$WORK_DIR/qpdf-static-$ARCH"
+DEPS_PREFIX="$PREFIX/deps"
+SOURCES_DIR="$WORK_DIR/sources"
+
 BUILD_JOBS="$(plat_cpu_count)"
 if ! [[ "$BUILD_JOBS" =~ ^[0-9]+$ ]] || [[ "$BUILD_JOBS" -lt 1 ]]; then
   BUILD_JOBS=2
 fi
 
-mkdir -p sources "$PREFIX"
-cd sources
-if [[ $? -ne 0 ]]; then echo "❌ Cannot enter $(pwd)/sources"; exit 1; fi
-SOURCES_DIR="$(pwd)"
-
-# CMake detection
-CMAKE="$(plat_find_cmake)"
-if [[ -z "$CMAKE" ]]; then
-  echo "❌ CMake not found. Please install CMake first."
-  exit 1
-fi
-
-echo "Using CMake: $CMAKE"
-
 # ===================== DOWNLOAD FUNCTION =====================
 download() {
     local url=$1
     local output=$2
-    echo "⬇️  Downloading: $output"
+    echo "⬇️  Downloading: $(/usr/bin/basename -- "$output")"
 
+    # Into a .part file, renamed when complete: a fetch killed part-way (replay
+    # stopping a step, Ctrl-C) must not leave a file that passes the "already
+    # downloaded" test of the next run and fails only at extraction.
+    local _part="$output.part"
     local i
     local size
+    local _status
     for i in {1..3}; do
-        /usr/bin/curl -L --fail --silent --show-error -o "$output" "$url"
-        if [[ $? -eq 0 ]]; then
+        /usr/bin/curl -L --fail --silent --show-error -o "$_part" "$url"
+        _status=$?
+        if [[ $_status -eq 0 ]]; then
+            /bin/mv -f "$_part" "$output"
+            _status=$?
+        fi
+        if [[ $_status -eq 0 ]]; then
             size="$(plat_file_size "$output")"
             [[ "$size" =~ ^[0-9]+$ ]] || size=0
             echo "   ✓ Downloaded ($((size/1024)) KB)"
@@ -124,9 +222,7 @@ download() {
             sleep 2
         fi
     done
-    # A partial file would otherwise pass the "already downloaded" test of the
-    # next run, or of a fallback URL, and fail only at extraction.
-    /bin/rm -f "$output"
+    /bin/rm -f "$_part"
     echo "❌ Failed to download $url"
     return 1
 }
@@ -245,65 +341,120 @@ detect_latest_nasm() {
     echo "  Detection failed — falling back to $NASM_VERSION"
 }
 
-# ===================== RESOLVE VERSIONS =====================
-echo "=== Resolving component versions ==="
-[[ "$ZLIB_VERSION"    == "auto" ]] && detect_latest_zlib
-[[ "$JPEG_VERSION"    == "auto" ]] && detect_latest_jpeg
-[[ "$OPENSSL_VERSION" == "auto" ]] && detect_latest_openssl
-[[ "$QPDF_VERSION"    == "auto" ]] && detect_latest_qpdf
-if [[ "$NASM_VERSION" == "auto" ]]; then
-  if [[ $NEEDS_NASM -eq 1 ]]; then
-    detect_latest_nasm
-  else
-    NASM_VERSION="3.02"
+# Resolves every "auto" version once, up front. Under replay the playlist then
+# carries concrete versions in each step's command line, which keeps the steps
+# consistent and makes a version bump change the identity of every step that
+# depends on it.
+resolve_versions() {
+  echo "=== Resolving component versions ==="
+  [[ "$ZLIB_VERSION"    == "auto" ]] && detect_latest_zlib
+  [[ "$JPEG_VERSION"    == "auto" ]] && detect_latest_jpeg
+  [[ "$OPENSSL_VERSION" == "auto" ]] && detect_latest_openssl
+  [[ "$QPDF_VERSION"    == "auto" ]] && detect_latest_qpdf
+  if [[ "$NASM_VERSION" == "auto" ]]; then
+    if [[ $NEEDS_NASM -eq 1 ]]; then
+      detect_latest_nasm
+    else
+      NASM_VERSION="3.02"
+    fi
   fi
-fi
-echo ""
+  echo ""
+}
 
-# ===================== HOST CAPABILITY =====================
-# Sets HOST_ARCH (and on macOS ROSETTA_OK), and announces what this host cannot
-# test before the long build starts.
-plat_prepare_host
+print_versions() {
+  echo "=== Building qpdf $QPDF_VERSION ($ARCH) statically ==="
+  echo "Using versions:"
+  echo "   zlib             : $ZLIB_VERSION"
+  echo "   libjpeg-turbo    : $JPEG_VERSION"
+  echo "   OpenSSL          : $OPENSSL_VERSION"
+  echo "   qpdf             : $QPDF_VERSION"
+  echo ""
+}
 
-echo "=== Building qpdf $QPDF_VERSION ($ARCH) statically ==="
-echo "Using versions:"
-echo "   zlib             : $ZLIB_VERSION"
-echo "   libjpeg-turbo    : $JPEG_VERSION"
-echo "   OpenSSL          : $OPENSSL_VERSION"
-echo "   qpdf             : $QPDF_VERSION"
-echo ""
+# ===================== PATHS =====================
+zlib_tarball()    { echo "$SOURCES_DIR/zlib-${ZLIB_VERSION}.tar.gz"; }
+jpeg_tarball()    { echo "$SOURCES_DIR/libjpeg-turbo-${JPEG_VERSION}.tar.gz"; }
+openssl_tarball() { echo "$SOURCES_DIR/openssl-${OPENSSL_VERSION}.tar.gz"; }
+qpdf_tarball()    { echo "$SOURCES_DIR/qpdf-${QPDF_VERSION}.tar.gz"; }
+zlib_src()        { echo "$SOURCES_DIR/zlib-${ZLIB_VERSION}"; }
+jpeg_src()        { echo "$SOURCES_DIR/libjpeg-turbo-${JPEG_VERSION}"; }
+openssl_src()     { echo "$SOURCES_DIR/openssl-${OPENSSL_VERSION}"; }
+qpdf_src()        { echo "$SOURCES_DIR/qpdf-${QPDF_VERSION}"; }
+
+# Where one slice of a dependency is installed. With a single slice that is the
+# final location; with several, each goes to its own folder and _merge_slices
+# combines them into the final one.
+_slice_prefix() { # <dependency> <slice>
+  if [[ $SLICE_COUNT -gt 1 ]]; then
+    echo "$DEPS_PREFIX/$1-$2"
+  else
+    echo "$DEPS_PREFIX/$1"
+  fi
+}
+
+_ensure_dir() { # <folder>
+  /bin/mkdir -p "$1"
+  [[ -d "$1" ]] || fail "Cannot create $1"
+}
+
+_find_cmake() {
+  CMAKE="$(plat_find_cmake)"
+  [[ -n "$CMAKE" ]] || fail "CMake not found. Please install CMake first."
+}
 
 # ===================== DOWNLOAD SOURCES =====================
-echo "=== Downloading sources ==="
 
-# zlib.net keeps every release under fossils/; GitHub carries the same tarball
-# as a release asset, and is the only one of the two reachable from build
-# machines whose network allows GitHub alone.
-if [[ ! -f "zlib-${ZLIB_VERSION}.tar.gz" ]]; then
-  download "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" "zlib-${ZLIB_VERSION}.tar.gz"
+fetch_zlib() {
+  local _tarball
+  _tarball="$(zlib_tarball)"
+  [[ -f "$_tarball" ]] && return 0
+  _ensure_dir "$SOURCES_DIR"
+  # zlib.net keeps every release under fossils/; GitHub carries the same tarball
+  # as a release asset, and is the only one of the two reachable from build
+  # machines whose network allows GitHub alone.
+  download "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" "$_tarball"
   if [[ $? -ne 0 ]]; then
     echo "   Trying the GitHub release instead"
     download "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" \
-             "zlib-${ZLIB_VERSION}.tar.gz" || exit 1
+             "$_tarball" || exit 1
   fi
-fi
-[[ ! -f "libjpeg-turbo-${JPEG_VERSION}.tar.gz" ]] && \
-  { download "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/${JPEG_VERSION}.tar.gz" \
-             "libjpeg-turbo-${JPEG_VERSION}.tar.gz" || exit 1; }
-[[ ! -f "openssl-${OPENSSL_VERSION}.tar.gz" ]] && \
-  { download "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
-             "openssl-${OPENSSL_VERSION}.tar.gz" || exit 1; }
-[[ ! -f "qpdf-${QPDF_VERSION}.tar.gz" ]] && \
-  { download "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}.tar.gz" \
-             "qpdf-${QPDF_VERSION}.tar.gz" || exit 1; }
+}
+
+fetch_jpeg() {
+  local _tarball
+  _tarball="$(jpeg_tarball)"
+  [[ -f "$_tarball" ]] && return 0
+  _ensure_dir "$SOURCES_DIR"
+  download "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/${JPEG_VERSION}.tar.gz" \
+           "$_tarball" || exit 1
+}
+
+fetch_openssl() {
+  local _tarball
+  _tarball="$(openssl_tarball)"
+  [[ -f "$_tarball" ]] && return 0
+  _ensure_dir "$SOURCES_DIR"
+  download "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+           "$_tarball" || exit 1
+}
+
+fetch_qpdf() {
+  local _tarball
+  _tarball="$(qpdf_tarball)"
+  [[ -f "$_tarball" ]] && return 0
+  _ensure_dir "$SOURCES_DIR"
+  download "https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}.tar.gz" \
+           "$_tarball" || exit 1
+}
 
 # ===================== NASM (for x86_64 libjpeg-turbo SIMD) =====================
 # The assembler runs on the BUILD machine, so it has to be native to the host.
 # The prebuilt macOS binaries on nasm.us are x86_64-only and therefore need
 # Rosetta, which is absent on recent macOS releases on Apple silicon. Build nasm
 # from source instead: nasm is a cross-assembler, so a host-native build emits
-# x86_64 objects for the x86_64 slice without any emulation.
-NASM_BIN=""
+# x86_64 objects for the x86_64 slice without any emulation. Under replay this
+# runs before the playlist, and the x86_64 libjpeg-turbo step is handed the
+# result as --nasm-bin.
 
 _nasm_runs() {
   # True only if this candidate assembler actually executes on this host.
@@ -330,7 +481,7 @@ _build_nasm_from_source() {
   fi
 
   /bin/rm -rf "$_src_root"
-  mkdir -p "$_src_root"
+  /bin/mkdir -p "$_src_root"
   /usr/bin/tar -xf "$SOURCES_DIR/$_tarball" -C "$_src_root"
   if [[ $? -ne 0 ]]; then
     echo "   WARNING: could not extract $_tarball"
@@ -347,16 +498,16 @@ _build_nasm_from_source() {
   ./configure --prefix="$_src_dir/_unused" > "$_log" 2>&1
   if [[ $? -ne 0 ]]; then
     echo "   WARNING: NASM configure failed - see $_log"
-    cd "$SOURCES_DIR"
+    cd "$WORK_DIR"
     return 1
   fi
   /usr/bin/make -j$BUILD_JOBS nasm >> "$_log" 2>&1
   if [[ $? -ne 0 ]]; then
     echo "   WARNING: NASM build failed - see $_log"
-    cd "$SOURCES_DIR"
+    cd "$WORK_DIR"
     return 1
   fi
-  cd "$SOURCES_DIR"
+  cd "$WORK_DIR"
 
   _nasm_runs "$_src_dir/nasm"
   if [[ $? -ne 0 ]]; then
@@ -393,41 +544,32 @@ _find_or_build_nasm() {
   return $?
 }
 
-if [[ $NEEDS_NASM -eq 1 ]]; then
+prepare_nasm() {
+  [[ $NEEDS_NASM -eq 1 ]] || return 0
+  _ensure_dir "$SOURCES_DIR"
   _find_or_build_nasm
   if [[ -n "$NASM_BIN" ]]; then
     echo "   NASM: $NASM_BIN ($("$NASM_BIN" -v 2>/dev/null))"
   else
     echo "   WARNING: NASM unavailable - the x86_64 libjpeg-turbo slice will be built without SIMD"
   fi
-fi
+}
 
 # ===================== EXTRACT =====================
-echo "=== Extracting archives ==="
-
-[[ ! -d "zlib-${ZLIB_VERSION}" ]] && \
-  { /usr/bin/tar -xzf "zlib-${ZLIB_VERSION}.tar.gz" || { echo "❌ Failed to extract zlib"; exit 1; }; }
-[[ ! -d "libjpeg-turbo-${JPEG_VERSION}" ]] && \
-  { /usr/bin/tar -xzf "libjpeg-turbo-${JPEG_VERSION}.tar.gz" || { echo "❌ Failed to extract libjpeg-turbo"; exit 1; }; }
-[[ ! -d "openssl-${OPENSSL_VERSION}" ]] && \
-  { /usr/bin/tar -xzf "openssl-${OPENSSL_VERSION}.tar.gz" || { echo "❌ Failed to extract OpenSSL"; exit 1; }; }
-[[ ! -d "qpdf-${QPDF_VERSION}" ]] && \
-  { /usr/bin/tar -xzf "qpdf-${QPDF_VERSION}.tar.gz" || { echo "❌ Failed to extract qpdf"; exit 1; }; }
-
-echo "=== Building dependencies ==="
-
-DEPS_PREFIX="$PREFIX/deps"
-
-# Where one slice of a dependency is installed. With a single slice that is the
-# final location; with several, each goes to its own folder and _merge_slices
-# combines them into the final one.
-_slice_prefix() { # <dependency> <slice>
-  if [[ $SLICE_COUNT -gt 1 ]]; then
-    echo "$DEPS_PREFIX/$1-$2"
-  else
-    echo "$DEPS_PREFIX/$1"
+# Extracts <tarball> into the sources folder unless <marker>, a file the
+# extraction creates, is already there.
+_unpack() { # <tarball> <marker> <label>
+  [[ -f "$2" ]] && return 0
+  /usr/bin/tar -xzf "$1" -C "$SOURCES_DIR"
+  if [[ $? -ne 0 || ! -f "$2" ]]; then
+    fail "Failed to extract $3"
   fi
 }
+
+unpack_zlib()    { _unpack "$(zlib_tarball)"    "$(zlib_src)/configure"         zlib; }
+unpack_jpeg()    { _unpack "$(jpeg_tarball)"    "$(jpeg_src)/CMakeLists.txt"    libjpeg-turbo; }
+unpack_openssl() { _unpack "$(openssl_tarball)" "$(openssl_src)/Configure"      OpenSSL; }
+unpack_qpdf()    { _unpack "$(qpdf_tarball)"    "$(qpdf_src)/CMakeLists.txt"    qpdf; }
 
 # Merges each named static library of every slice into $DEPS_PREFIX/<dep>/lib,
 # and takes the headers from the first slice (they do not differ by slice).
@@ -457,105 +599,94 @@ _merge_slices() { # <dependency> <library file>...
 }
 
 # ===================== ZLIB =====================
-echo "🔨 Building zlib ${ZLIB_VERSION}..."
-cd "zlib-${ZLIB_VERSION}"
-if [[ $? -ne 0 ]]; then echo "❌ zlib source folder missing"; exit 1; fi
+# All slices in one phase: zlib builds in its source tree, so two slices cannot
+# build at the same time, and the whole of it takes seconds.
+build_zlib() {
+  echo "🔨 Building zlib ${ZLIB_VERSION}..."
+  cd "$(zlib_src)" || fail "zlib source folder missing"
 
-_zlib_clean() {
-  # Object files left behind by an aborted run carry the wrong architecture and
-  # make would consider them up to date, so start every slice from scratch.
-  if [[ -f Makefile ]]; then
-    /usr/bin/make distclean > /dev/null 2>&1
-  fi
+  local _slice
+  for _slice in $SLICES; do
+    # Object files left behind by an aborted run carry the wrong architecture and
+    # make would consider them up to date, so start every slice from scratch.
+    if [[ -f Makefile ]]; then
+      /usr/bin/make distclean > /dev/null 2>&1
+    fi
+    # -O3 explicitly: zlib's configure adds its default -O3 only when CFLAGS is
+    # unset, so passing any CFLAGS would otherwise build it unoptimized.
+    CFLAGS="-O3 -fPIC $(plat_c_arch_flags "$_slice")" \
+      ./configure --static --prefix="$(_slice_prefix zlib "$_slice")"
+    if [[ $? -ne 0 ]]; then fail "zlib $_slice configure failed"; fi
+    /usr/bin/make -j$BUILD_JOBS && /usr/bin/make install
+    if [[ $? -ne 0 ]]; then fail "zlib $_slice build failed"; fi
+  done
+  _merge_slices zlib libz.a || exit 1
+  cd "$WORK_DIR"
 }
-
-for _slice in $SLICES; do
-  _zlib_clean
-  # -O3 explicitly: zlib's configure adds its default -O3 only when CFLAGS is
-  # unset, so passing any CFLAGS would otherwise build it unoptimized.
-  CFLAGS="-O3 -fPIC $(plat_c_arch_flags "$_slice")" \
-    ./configure --static --prefix="$(_slice_prefix zlib "$_slice")"
-  if [[ $? -ne 0 ]]; then echo "❌ zlib $_slice configure failed"; exit 1; fi
-  /usr/bin/make -j$BUILD_JOBS && /usr/bin/make install
-  if [[ $? -ne 0 ]]; then echo "❌ zlib $_slice build failed"; exit 1; fi
-done
-_merge_slices zlib libz.a || exit 1
-
-cd ..
 
 # ===================== LIBJPEG-TURBO =====================
-echo "🔨 Building libjpeg-turbo ${JPEG_VERSION}..."
-cd "libjpeg-turbo-${JPEG_VERSION}"
-if [[ $? -ne 0 ]]; then echo "❌ libjpeg-turbo source folder missing"; exit 1; fi
+build_jpeg_slice() { # <slice>
+  local _slice="$1"
+  echo "🔨 Building libjpeg-turbo ${JPEG_VERSION} ($_slice)..."
+  cd "$(jpeg_src)" || fail "libjpeg-turbo source folder missing"
+  _find_cmake
 
-_jpeg_build() {
-  # $1 = build dir, $2 = slice, $3 = install prefix, remaining args = extra CMake flags
-  local _dir="$1" _arch="$2" _prefix="$3"
-  shift 3
-  plat_cmake_arch_args "$_arch"
-  # CMAKE_INSTALL_LIBDIR=lib: libjpeg-turbo would install into lib64 on 64-bit
-  # Linux, and the qpdf step below names lib/libjpeg.a.
-  "$CMAKE" -B "$_dir" -G "Unix Makefiles" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_INSTALL_PREFIX="$_prefix" \
-    -DCMAKE_INSTALL_LIBDIR=lib \
-    "${PLAT_CMAKE_ARGS[@]}" \
-    -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
-    "$@"
-  if [[ $? -ne 0 ]]; then
-    echo "❌ libjpeg-turbo $_arch CMake configure failed"
-    return 1
-  fi
-  "$CMAKE" --build "$_dir" -j$BUILD_JOBS
-  if [[ $? -ne 0 ]]; then
-    echo "❌ libjpeg-turbo $_arch build failed"
-    return 1
-  fi
-  "$CMAKE" --install "$_dir"
-  if [[ $? -ne 0 ]]; then
-    echo "❌ libjpeg-turbo $_arch install failed"
-    return 1
-  fi
-  return 0
-}
-
-for _slice in $SLICES; do
   # x86_64: the SIMD kernels are NASM sources, so they need a runnable
   # assembler. arm64/aarch64 SIMD uses Neon intrinsics, no assembler needed.
   # An array keeps a NASM path with spaces as one argument. WITH_SIMD is set
   # explicitly because a cached WITH_SIMD=0 from an earlier run without NASM
   # would otherwise stick in the build folder's CMakeCache.txt. One build folder
   # per slice: a CMake cache from another architecture must not be reused.
-  JPEG_SIMD_FLAGS=()
+  local _simd=()
   if [[ "$_slice" == "x86_64" && -n "$NASM_BIN" ]]; then
-    JPEG_SIMD_FLAGS=("-DWITH_SIMD=1" "-DCMAKE_ASM_NASM_COMPILER=$NASM_BIN")
+    _simd=("-DWITH_SIMD=1" "-DCMAKE_ASM_NASM_COMPILER=$NASM_BIN")
   elif [[ "$_slice" == "x86_64" ]]; then
-    JPEG_SIMD_FLAGS=("-DWITH_SIMD=0")
+    _simd=("-DWITH_SIMD=0")
   fi
-  _jpeg_build "build-$_slice" "$_slice" "$(_slice_prefix jpeg "$_slice")" \
-    ${JPEG_SIMD_FLAGS[@]+"${JPEG_SIMD_FLAGS[@]}"}
-  if [[ $? -ne 0 ]]; then exit 1; fi
-done
-_merge_slices jpeg libjpeg.a || exit 1
 
-cd ..
+  local _dir="build-$_slice"
+  plat_cmake_arch_args "$_slice"
+  # CMAKE_INSTALL_LIBDIR=lib: libjpeg-turbo would install into lib64 on 64-bit
+  # Linux, and the qpdf step names lib/libjpeg.a.
+  "$CMAKE" -B "$_dir" -G "Unix Makefiles" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$(_slice_prefix jpeg "$_slice")" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    "${PLAT_CMAKE_ARGS[@]}" \
+    -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
+    ${_simd[@]+"${_simd[@]}"}
+  if [[ $? -ne 0 ]]; then fail "libjpeg-turbo $_slice CMake configure failed"; fi
+  "$CMAKE" --build "$_dir" -j$BUILD_JOBS
+  if [[ $? -ne 0 ]]; then fail "libjpeg-turbo $_slice build failed"; fi
+  "$CMAKE" --install "$_dir"
+  if [[ $? -ne 0 ]]; then fail "libjpeg-turbo $_slice install failed"; fi
+  cd "$WORK_DIR"
+}
+
+merge_jpeg() {
+  _merge_slices jpeg libjpeg.a || exit 1
+}
 
 # ===================== OPENSSL =====================
-echo "🔨 Building OpenSSL ${OPENSSL_VERSION}..."
-cd "openssl-${OPENSSL_VERSION}"
-if [[ $? -ne 0 ]]; then echo "❌ OpenSSL source folder missing"; exit 1; fi
-OPENSSL_SRC="$(pwd)"
-
-_openssl_build() {
-  local _target="$1" _prefix="$2" _dir="$3"
+build_openssl_slice() { # <slice>
+  local _slice="$1"
+  local _target
+  _target="$(plat_openssl_target "$_slice")"
+  [[ -n "$_target" ]] || fail "No OpenSSL target for $_slice"
+  local _prefix
+  _prefix="$(_slice_prefix openssl "$_slice")"
+  local _src
+  _src="$(openssl_src)"
+  echo "🔨 Building OpenSSL ${OPENSSL_VERSION} ($_slice)..."
 
   # Out-of-tree build, one directory per architecture. Building both slices in
   # the source tree meant make saw leftover objects of the other architecture as
   # up to date and ar's "qc" appended them, yielding a fat libapps.a/libcrypto.a
-  # whose wrong-arch members then failed to link.
-  mkdir -p "$OPENSSL_SRC/$_dir"
-  cd "$OPENSSL_SRC/$_dir"
-  if [[ $? -ne 0 ]]; then echo "❌ OpenSSL build directory unavailable: $OPENSSL_SRC/$_dir"; exit 1; fi
+  # whose wrong-arch members then failed to link. It also lets replay build the
+  # two slices at the same time.
+  local _dir="$_src/build-$_slice"
+  /bin/mkdir -p "$_dir"
+  cd "$_dir" || fail "OpenSSL build directory unavailable: $_dir"
 
   # no-apps drops the openssl command line tool: qpdf links only libcrypto, and
   # the tool is a large part of the build.
@@ -573,104 +704,101 @@ _openssl_build() {
   # OSSL_PROVIDER_load(ctx,"legacy") resolves without a module file on disk.
   #
   # --libdir=lib: OpenSSL installs into lib64 on x86_64 Linux, and the qpdf
-  # step below and the legacy-provider check name lib/libcrypto.a.
+  # step and the legacy-provider check name lib/libcrypto.a.
   plat_openssl_args
-  /usr/bin/perl "$OPENSSL_SRC/Configure" "$_target" no-shared no-module no-tests no-apps no-docs \
+  /usr/bin/perl "$_src/Configure" "$_target" no-shared no-module no-tests no-apps no-docs \
     ${PLAT_OPENSSL_ARGS[@]+"${PLAT_OPENSSL_ARGS[@]}"} \
     --prefix="$_prefix" --openssldir="$_prefix" --libdir=lib
-  if [[ $? -ne 0 ]]; then echo "❌ OpenSSL Configure failed ($_target)"; exit 1; fi
+  if [[ $? -ne 0 ]]; then fail "OpenSSL Configure failed ($_target)"; fi
 
   /usr/bin/make -j$BUILD_JOBS
-  if [[ $? -ne 0 ]]; then echo "❌ OpenSSL make failed ($_target)"; exit 1; fi
+  if [[ $? -ne 0 ]]; then fail "OpenSSL make failed ($_target)"; fi
 
   /usr/bin/make install_sw
-  if [[ $? -ne 0 ]]; then echo "❌ OpenSSL install failed ($_target)"; exit 1; fi
+  if [[ $? -ne 0 ]]; then fail "OpenSSL install failed ($_target)"; fi
 
   # Fail loudly if the legacy provider did not get linked in - otherwise the
   # breakage only surfaces much later, as a runtime error on RC4 files.
   local _legacy_syms
   _legacy_syms="$(/usr/bin/nm "$_prefix/lib/libcrypto.a" 2>/dev/null | /usr/bin/grep -c "ossl_legacy_provider_init")"
   if [[ "$_legacy_syms" == "0" || -z "$_legacy_syms" ]]; then
-    echo "❌ OpenSSL built without a built-in legacy provider ($_target) - qpdf could not read RC4/AES-128 PDFs"
-    exit 1
+    fail "OpenSSL built without a built-in legacy provider ($_target) - qpdf could not read RC4/AES-128 PDFs"
   fi
 
-  cd "$OPENSSL_SRC"
+  cd "$WORK_DIR"
 }
 
-for _slice in $SLICES; do
-  _target="$(plat_openssl_target "$_slice")"
-  if [[ -z "$_target" ]]; then echo "❌ No OpenSSL target for $_slice"; exit 1; fi
-  _openssl_build "$_target" "$(_slice_prefix openssl "$_slice")" "build-$_slice"
-done
-_merge_slices openssl libssl.a libcrypto.a || exit 1
-
-cd ..
+merge_openssl() {
+  _merge_slices openssl libssl.a libcrypto.a || exit 1
+}
 
 # ===================== QPDF =====================
-echo "🔨 Building qpdf ${QPDF_VERSION}..."
-cd "qpdf-${QPDF_VERSION}"
-if [[ $? -ne 0 ]]; then echo "❌ qpdf source folder missing"; exit 1; fi
+build_qpdf() {
+  echo "🔨 Building qpdf ${QPDF_VERSION}..."
+  cd "$(qpdf_src)" || fail "qpdf source folder missing"
+  _find_cmake
 
-# Per-arch build dir: a CMake cache from a run with different architectures must
-# not be reused, since stale objects of the wrong arch link but do not lipo.
-QPDF_BUILD_DIR="build-$ARCH"
-mkdir -p "$QPDF_BUILD_DIR"
-cd "$QPDF_BUILD_DIR"
-if [[ $? -ne 0 ]]; then echo "❌ qpdf build directory unavailable: $QPDF_BUILD_DIR"; exit 1; fi
+  # Per-arch build dir: a CMake cache from a run with different architectures must
+  # not be reused, since stale objects of the wrong arch link but do not lipo.
+  local _build_dir="build-$ARCH"
+  /bin/mkdir -p "$_build_dir"
+  cd "$_build_dir" || fail "qpdf build directory unavailable: $_build_dir"
 
-echo "   Running CMake configuration..."
-# qpdf asks pkg-config for zlib, libjpeg, openssl and gnutls BEFORE it looks at
-# the *_H_PATH / *_LIB_PATH cache variables below. With Homebrew's pkg-config
-# installed (or a Linux system's own .pc files) that silently picks the system's
-# shared libraries (and turns gnutls on as the default crypto); on macOS the
-# universal link then fails for the other arch. An empty PKG_CONFIG_LIBDIR,
-# plus PKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF (CMake would otherwise add
-# <prefix>/lib/pkgconfig for each CMAKE_PREFIX_PATH entry), makes every
-# pkg_check_modules() miss, so the explicit paths win. qpdf ignores
-# OPENSSL_ROOT_DIR; it reads OPENSSL_H_PATH and OPENSSL_LIB_PATH. Implicit crypto
-# is off so an installed gnutls is never used. FindPkgConfig caches a
-# successful lookup and never repeats it, so a cache left by an earlier run
-# that did see the system's libraries would keep them; start clean.
-NO_PKGCONFIG_DIR="$DEPS_PREFIX/no-pkgconfig"
-mkdir -p "$NO_PKGCONFIG_DIR"
-/bin/rm -f CMakeCache.txt
-plat_cmake_arch_args "$CMAKE_ARCHS"
-PKG_CONFIG_LIBDIR="$NO_PKGCONFIG_DIR" PKG_CONFIG_PATH="" \
-"$CMAKE" -S .. -B . \
-  -G "Unix Makefiles" \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=OFF \
-  "${PLAT_CMAKE_ARGS[@]}" \
-  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-  -DCMAKE_PREFIX_PATH="$DEPS_PREFIX/zlib;$DEPS_PREFIX/jpeg;$DEPS_PREFIX/openssl" \
-  -DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF \
-  -DZLIB_H_PATH="$DEPS_PREFIX/zlib/include" \
-  -DZLIB_LIB_PATH="$DEPS_PREFIX/zlib/lib/libz.a" \
-  -DLIBJPEG_H_PATH="$DEPS_PREFIX/jpeg/include" \
-  -DLIBJPEG_LIB_PATH="$DEPS_PREFIX/jpeg/lib/libjpeg.a" \
-  -DOPENSSL_H_PATH="$DEPS_PREFIX/openssl/include" \
-  -DOPENSSL_LIB_PATH="$DEPS_PREFIX/openssl/lib/libcrypto.a" \
-  -DUSE_IMPLICIT_CRYPTO=OFF \
-  -DREQUIRE_CRYPTO_OPENSSL=ON \
-  -DDEFAULT_CRYPTO=openssl \
-  -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
-  ..
+  echo "   Running CMake configuration..."
+  # qpdf asks pkg-config for zlib, libjpeg, openssl and gnutls BEFORE it looks at
+  # the *_H_PATH / *_LIB_PATH cache variables below. With Homebrew's pkg-config
+  # installed (or a Linux system's own .pc files) that silently picks the system's
+  # shared libraries (and turns gnutls on as the default crypto); on macOS the
+  # universal link then fails for the other arch. An empty PKG_CONFIG_LIBDIR,
+  # plus PKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF (CMake would otherwise add
+  # <prefix>/lib/pkgconfig for each CMAKE_PREFIX_PATH entry), makes every
+  # pkg_check_modules() miss, so the explicit paths win. qpdf ignores
+  # OPENSSL_ROOT_DIR; it reads OPENSSL_H_PATH and OPENSSL_LIB_PATH. Implicit crypto
+  # is off so an installed gnutls is never used. FindPkgConfig caches a
+  # successful lookup and never repeats it, so a cache left by an earlier run
+  # that did see the system's libraries would keep them; start clean.
+  local _no_pkgconfig="$DEPS_PREFIX/no-pkgconfig"
+  /bin/mkdir -p "$_no_pkgconfig"
+  /bin/rm -f CMakeCache.txt
+  plat_cmake_arch_args "$CMAKE_ARCHS"
+  PKG_CONFIG_LIBDIR="$_no_pkgconfig" PKG_CONFIG_PATH="" \
+  "$CMAKE" -S .. -B . \
+    -G "Unix Makefiles" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    "${PLAT_CMAKE_ARGS[@]}" \
+    -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+    -DCMAKE_PREFIX_PATH="$DEPS_PREFIX/zlib;$DEPS_PREFIX/jpeg;$DEPS_PREFIX/openssl" \
+    -DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF \
+    -DZLIB_H_PATH="$DEPS_PREFIX/zlib/include" \
+    -DZLIB_LIB_PATH="$DEPS_PREFIX/zlib/lib/libz.a" \
+    -DLIBJPEG_H_PATH="$DEPS_PREFIX/jpeg/include" \
+    -DLIBJPEG_LIB_PATH="$DEPS_PREFIX/jpeg/lib/libjpeg.a" \
+    -DOPENSSL_H_PATH="$DEPS_PREFIX/openssl/include" \
+    -DOPENSSL_LIB_PATH="$DEPS_PREFIX/openssl/lib/libcrypto.a" \
+    -DUSE_IMPLICIT_CRYPTO=OFF \
+    -DREQUIRE_CRYPTO_OPENSSL=ON \
+    -DDEFAULT_CRYPTO=openssl \
+    -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" \
+    ..
+  if [[ $? -ne 0 ]]; then fail "qpdf CMake failed"; fi
 
-if [[ $? -ne 0 ]]; then echo "❌ qpdf CMake failed"; exit 1; fi
+  echo "   Building qpdf (this may take several minutes)..."
+  /usr/bin/make -j$BUILD_JOBS
+  if [[ $? -ne 0 ]]; then fail "qpdf make failed"; fi
 
-echo "   Building qpdf (this may take several minutes)..."
-/usr/bin/make -j$BUILD_JOBS
-if [[ $? -ne 0 ]]; then echo "❌ qpdf make failed"; exit 1; fi
-
-/usr/bin/make install
-if [[ $? -ne 0 ]]; then echo "❌ qpdf install failed"; exit 1; fi
+  /usr/bin/make install
+  if [[ $? -ne 0 ]]; then fail "qpdf install failed"; fi
+  cd "$WORK_DIR"
+}
 
 # ===================== SMOKE TESTS =====================
+run_smoke_tests() {
 echo ""
 echo "=== Running smoke tests ==="
 
 QPDF_BIN="$PREFIX/bin/qpdf"
+[[ -x "$QPDF_BIN" ]] || fail "No qpdf binary at $QPDF_BIN"
 # An explicit template: a bare "mktemp -d" on macOS ignores TMPDIR and always
 # uses the per-user /var/folders directory.
 SMOKE_TMP="$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/qpdf-smoke.XXXXXX")"
@@ -682,25 +810,6 @@ trap '/bin/rm -rf "$SMOKE_TMP"' EXIT
 
 _pass=0; _fail=0
 
-# Runs a check; on failure prints the first lines of what it said, so a failed
-# platform check (a disallowed library, a too-new glibc symbol) names itself.
-_check() {
-    local desc="$1"; shift
-    local _out
-    _out="$("$@" 2>&1)"
-    local _status=$?
-    if [[ $_status -eq 0 ]]; then
-        echo "  ✅ $desc"
-        ((_pass++))
-    else
-        echo "  ❌ $desc"
-        if [[ -n "$_out" ]]; then
-            printf '%s\n' "$_out" | /usr/bin/head -5 | /usr/bin/sed 's/^/      /'
-        fi
-        ((_fail++))
-    fi
-}
-
 # --- Static inspection of the binary (always possible) ---
 plat_inspect_binary "$QPDF_BIN"
 
@@ -709,6 +818,8 @@ plat_inspect_binary "$QPDF_BIN"
 # file ("file does not contain any pages"), so the page-level tests need a real
 # one-page PDF. The xref offsets below are exact, so --check on this fixture is
 # warning-free: any complaint in the tests comes from the binary, not the input.
+# Each xref entry ends with a space: entries are 20 bytes by the PDF spec, and
+# editors that trim trailing whitespace break that.
 SMOKE_PDF="$SMOKE_TMP/onepage.pdf"
 /bin/cat > "$SMOKE_PDF" <<'SMOKE_PDF_EOF'
 %PDF-1.4
@@ -745,6 +856,39 @@ if [[ $? -ne 0 || ! -s "$SMOKE_PDF" ]]; then
     exit 1
 fi
 
+# Runs _pdf_suite once for every slice this host can execute (macOS: under
+# Rosetta for an x86_64 slice on Apple silicon).
+plat_run_smoke_suites
+
+# --- Summary ---
+echo ""
+if [[ $_fail -eq 0 ]]; then
+    echo "✅ All $_pass smoke tests passed"
+else
+    echo "❌ $_fail of $((_pass + _fail)) smoke tests FAILED — see above"
+    exit 1
+fi
+}
+
+# Runs a check; on failure prints the first lines of what it said, so a failed
+# platform check (a disallowed library, a too-new glibc symbol) names itself.
+_check() {
+    local desc="$1"; shift
+    local _out
+    _out="$("$@" 2>&1)"
+    local _status=$?
+    if [[ $_status -eq 0 ]]; then
+        echo "  ✅ $desc"
+        ((_pass++))
+    else
+        echo "  ❌ $desc"
+        if [[ -n "$_out" ]]; then
+            printf '%s\n' "$_out" | /usr/bin/head -5 | /usr/bin/sed 's/^/      /'
+        fi
+        ((_fail++))
+    fi
+}
+
 # --- Functional suite, runnable once per executable slice ---
 # $1 labels the tests, $2 names a private output dir, the rest is an optional
 # command prefix ("/usr/bin/arch -x86_64" to reach the x86_64 slice of a fat
@@ -752,7 +896,7 @@ fi
 _pdf_suite() {
     local _label="$1" _tag="$2"; shift 2
     local _d="$SMOKE_TMP/$_tag"
-    mkdir -p "$_d"
+    /bin/mkdir -p "$_d"
 
     _check "qpdf --version runs$_label" "$@" "$QPDF_BIN" --version
 
@@ -810,28 +954,418 @@ _pdf_suite() {
     fi
 }
 
-# Runs _pdf_suite once for every slice this host can execute (macOS: under
-# Rosetta for an x86_64 slice on Apple silicon).
-plat_run_smoke_suites
+# ===================== FINAL REPORT =====================
+final_report() {
+  local _qpdf_size
+  _qpdf_size="$(plat_file_size "$PREFIX/bin/qpdf")"
+  echo ""
+  echo "========================================"
+  echo "✅ Build completed successfully!"
+  echo "Binary location : $PREFIX/bin/qpdf"
+  echo "Architecture    : $ARCH"
+  echo "Size            : ${_qpdf_size:-unknown} bytes"
+  echo ""
+  plat_print_linkage "$PREFIX/bin/qpdf"
+  plat_final_notes
+  echo "========================================"
+}
 
-# --- Summary ---
-echo ""
-if [[ $_fail -eq 0 ]]; then
-    echo "✅ All $_pass smoke tests passed"
-else
-    echo "❌ $_fail of $((_pass + _fail)) smoke tests FAILED — see above"
-    exit 1
+# ===================== SEQUENTIAL ENGINE =====================
+build_sequential() {
+  resolve_versions
+  # Sets HOST_ARCH (and on macOS ROSETTA_OK), and announces what this host
+  # cannot test before the long build starts.
+  plat_prepare_host
+  print_versions
+
+  echo "=== Downloading sources ==="
+  fetch_zlib
+  fetch_jpeg
+  fetch_openssl
+  fetch_qpdf
+  prepare_nasm
+
+  echo "=== Extracting archives ==="
+  unpack_zlib
+  unpack_jpeg
+  unpack_openssl
+  unpack_qpdf
+
+  echo "=== Building dependencies ==="
+  build_zlib
+  local _slice
+  for _slice in $SLICES; do
+    build_jpeg_slice "$_slice"
+  done
+  merge_jpeg
+  for _slice in $SLICES; do
+    build_openssl_slice "$_slice"
+  done
+  merge_openssl
+
+  build_qpdf
+  run_smoke_tests
+  final_report
+}
+
+# ===================== REPLAY ENGINE =====================
+# The same phases, expressed as a playlist instead of a call sequence. replay
+# reads the file, derives an execution graph from the files each step declares
+# it consumes and produces, runs independent steps concurrently, and with
+# --cache skips any step whose declared world is unchanged since the last run.
+
+_require_version() { # <name> <value>
+  if [[ -z "$2" || "$2" == "auto" ]]; then
+    fail "task $TASK requires a resolved $1"
+  fi
+}
+
+_require_slice() {
+  case " $SLICES " in
+    *" $TASK_SLICE "*) ;;
+    *) fail "task $TASK requires --slice= one of: $SLICES (got \"$TASK_SLICE\")" ;;
+  esac
+}
+
+# One playlist step: one phase, with the versions it was handed.
+run_task() {
+  case "$TASK" in
+    fetch_zlib|unpack_zlib|build_zlib) _require_version --zlib-version "$ZLIB_VERSION" ;;
+    fetch_jpeg|unpack_jpeg|build_jpeg) _require_version --jpeg-version "$JPEG_VERSION" ;;
+    fetch_openssl|unpack_openssl|build_openssl) _require_version --openssl-version "$OPENSSL_VERSION" ;;
+    fetch_qpdf|unpack_qpdf|build_qpdf|verify) _require_version --qpdf-version "$QPDF_VERSION" ;;
+  esac
+  case "$TASK" in
+    build_jpeg|build_openssl) _require_slice ;;
+  esac
+
+  case "$TASK" in
+    fetch_zlib)     fetch_zlib ;;
+    fetch_jpeg)     fetch_jpeg ;;
+    fetch_openssl)  fetch_openssl ;;
+    fetch_qpdf)     fetch_qpdf ;;
+    unpack_zlib)    unpack_zlib ;;
+    unpack_jpeg)    unpack_jpeg ;;
+    unpack_openssl) unpack_openssl ;;
+    unpack_qpdf)    unpack_qpdf ;;
+    build_zlib)     build_zlib ;;
+    build_jpeg)     build_jpeg_slice "$TASK_SLICE" ;;
+    merge_jpeg)     merge_jpeg ;;
+    build_openssl)  build_openssl_slice "$TASK_SLICE" ;;
+    merge_openssl)  merge_openssl ;;
+    build_qpdf)     build_qpdf ;;
+    verify)         plat_prepare_host; run_smoke_tests; final_report ;;
+    *) fail "unknown --task: $TASK" ;;
+  esac
+}
+
+json_escape() {
+  printf '%s' "$1" | /usr/bin/sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+json_string_array() {
+  local _out=""
+  local _first=1
+  local _item
+  for _item in "$@"; do
+    if [[ $_first -eq 1 ]]; then _first=0; else _out="${_out}, "; fi
+    _out="${_out}\"$(json_escape "$_item")\""
+  done
+  printf '[%s]' "$_out"
+}
+
+# The command line a step is invoked with, carrying only the values its phase
+# reads. replay identifies a step by its expanded command line, so a version a
+# phase never looks at would still become part of its identity: handing
+# --openssl-version to the zlib build would make an OpenSSL bump rebuild zlib.
+# Steps that must re-run after such a bump are pulled in by their declared
+# inputs instead (build_qpdf reads the libraries the OpenSSL steps produce).
+TASK_ARGS=()
+set_task_arguments() { # <task> [<slice>]
+  local _task="$1"
+  TASK_ARGS=("--task=$_task" "--work-dir=$WORK_DIR" "--arch=$ARCH")
+  [[ -n "$2" ]] && TASK_ARGS+=("--slice=$2")
+  case "$_task" in
+    fetch_zlib|unpack_zlib|build_zlib)          TASK_ARGS+=("--zlib-version=$ZLIB_VERSION") ;;
+    fetch_jpeg|unpack_jpeg|build_jpeg)          TASK_ARGS+=("--jpeg-version=$JPEG_VERSION") ;;
+    fetch_openssl|unpack_openssl|build_openssl) TASK_ARGS+=("--openssl-version=$OPENSSL_VERSION") ;;
+    fetch_qpdf|unpack_qpdf|build_qpdf|verify)   TASK_ARGS+=("--qpdf-version=$QPDF_VERSION") ;;
+  esac
+  if [[ "$_task" == "build_jpeg" && "$2" == "x86_64" && -n "$NASM_BIN" ]]; then
+    TASK_ARGS+=("--nasm-bin=$NASM_BIN")
+  fi
+  if [[ "$_task" == "verify" ]]; then
+    local _floor_args
+    _floor_args="$(plat_floor_task_args)"
+    [[ -n "$_floor_args" ]] && TASK_ARGS+=("$_floor_args")
+  fi
+}
+
+PLAYLIST_STEPS=()
+TOOLCHAIN_INPUTS=()
+
+# add_step <task> <slice or ""> [--inputs P...] [--outputs P...]
+add_step() {
+  local _task="$1"
+  local _slice="$2"
+  shift 2
+  local _inputs=()
+  local _outputs=()
+  local _bucket="in"
+  local _arg
+  for _arg in "$@"; do
+    case "$_arg" in
+      --inputs)  _bucket="in";  continue ;;
+      --outputs) _bucket="out"; continue ;;
+    esac
+    if [[ "$_bucket" == "in" ]]; then _inputs+=("$_arg"); else _outputs+=("$_arg"); fi
+  done
+
+  # Every step re-enters this script, and replay identifies a step by its
+  # command line rather than by the bytes of the tool it names. Editing a phase
+  # would otherwise leave its stale product cached, so the script and the
+  # platform layer it sources are inputs of every step.
+  _inputs+=("$SCRIPT_PATH" "$SCRIPT_DIR/platform/platform.sh" "$SCRIPT_DIR/platform/darwin.sh" "$SCRIPT_DIR/platform/linux.sh")
+
+  set_task_arguments "$_task" "$_slice"
+  local _step="  {
+    \"action\": \"execute\",
+    \"tool\": \"$(json_escape "$SCRIPT_PATH")\",
+    \"arguments\": $(json_string_array "${TASK_ARGS[@]}"),
+    \"inputs\": $(json_string_array "${_inputs[@]}")"
+  if [[ ${#_outputs[@]} -gt 0 ]]; then
+    _step="${_step},
+    \"outputs\": $(json_string_array "${_outputs[@]}")"
+  fi
+  _step="${_step}
+  }"
+  PLAYLIST_STEPS+=("$_step")
+}
+
+generate_playlist() { # <playlist file>
+  local _playlist="$1"
+  PLAYLIST_STEPS=()
+
+  # The compiler files a toolchain upgrade changes: declaring them makes an
+  # upgrade rebuild everything compiled with the previous one.
+  TOOLCHAIN_INPUTS=()
+  local _tool
+  while IFS= read -r _tool; do
+    [[ -n "$_tool" ]] && TOOLCHAIN_INPUTS+=("$_tool")
+  done <<< "$(plat_toolchain_inputs)"
+  local _tc=(${TOOLCHAIN_INPUTS[@]+"${TOOLCHAIN_INPUTS[@]}"})
+
+  local _slice
+  local _sp
+
+  # zlib: all slices in one step (it builds in its source tree).
+  add_step fetch_zlib  "" --outputs "$(zlib_tarball)"
+  add_step unpack_zlib "" --inputs "$(zlib_tarball)" --outputs "$(zlib_src)/configure"
+  add_step build_zlib  "" --inputs "$(zlib_src)/configure" ${_tc[@]+"${_tc[@]}"} \
+                          --outputs "$DEPS_PREFIX/zlib/lib/libz.a" "$DEPS_PREFIX/zlib/include"
+
+  # libjpeg-turbo and OpenSSL: one step per slice, so the slices build at the
+  # same time, then a merge step when there is more than one. Each build
+  # declares its include folder beside its library, so restoring the declared
+  # outputs never yields a library without its headers.
+  add_step fetch_jpeg  "" --outputs "$(jpeg_tarball)"
+  add_step unpack_jpeg "" --inputs "$(jpeg_tarball)" --outputs "$(jpeg_src)/CMakeLists.txt"
+  local _jpeg_libs=()
+  for _slice in $SLICES; do
+    _sp="$(_slice_prefix jpeg "$_slice")"
+    local _nasm_input=()
+    if [[ "$_slice" == "x86_64" && -n "$NASM_BIN" ]]; then
+      _nasm_input=("$NASM_BIN")
+    fi
+    add_step build_jpeg "$_slice" \
+      --inputs "$(jpeg_src)/CMakeLists.txt" ${_tc[@]+"${_tc[@]}"} ${_nasm_input[@]+"${_nasm_input[@]}"} \
+      --outputs "$_sp/lib/libjpeg.a" "$_sp/include"
+    _jpeg_libs+=("$_sp/lib/libjpeg.a" "$_sp/include")
+  done
+  if [[ $SLICE_COUNT -gt 1 ]]; then
+    add_step merge_jpeg "" --inputs "${_jpeg_libs[@]}" \
+      --outputs "$DEPS_PREFIX/jpeg/lib/libjpeg.a" "$DEPS_PREFIX/jpeg/include"
+  fi
+
+  add_step fetch_openssl  "" --outputs "$(openssl_tarball)"
+  add_step unpack_openssl "" --inputs "$(openssl_tarball)" --outputs "$(openssl_src)/Configure"
+  local _ssl_libs=()
+  for _slice in $SLICES; do
+    _sp="$(_slice_prefix openssl "$_slice")"
+    add_step build_openssl "$_slice" \
+      --inputs "$(openssl_src)/Configure" ${_tc[@]+"${_tc[@]}"} \
+      --outputs "$_sp/lib/libssl.a" "$_sp/lib/libcrypto.a" "$_sp/include"
+    _ssl_libs+=("$_sp/lib/libssl.a" "$_sp/lib/libcrypto.a" "$_sp/include")
+  done
+  if [[ $SLICE_COUNT -gt 1 ]]; then
+    add_step merge_openssl "" --inputs "${_ssl_libs[@]}" \
+      --outputs "$DEPS_PREFIX/openssl/lib/libssl.a" "$DEPS_PREFIX/openssl/lib/libcrypto.a" "$DEPS_PREFIX/openssl/include"
+  fi
+
+  add_step fetch_qpdf  "" --outputs "$(qpdf_tarball)"
+  add_step unpack_qpdf "" --inputs "$(qpdf_tarball)" --outputs "$(qpdf_src)/CMakeLists.txt"
+  add_step build_qpdf  "" \
+    --inputs "$(qpdf_src)/CMakeLists.txt" ${_tc[@]+"${_tc[@]}"} \
+             "$DEPS_PREFIX/zlib/lib/libz.a" "$DEPS_PREFIX/zlib/include" \
+             "$DEPS_PREFIX/jpeg/lib/libjpeg.a" "$DEPS_PREFIX/jpeg/include" \
+             "$DEPS_PREFIX/openssl/lib/libcrypto.a" "$DEPS_PREFIX/openssl/include" \
+    --outputs "$PREFIX/bin/qpdf"
+
+  # No declared outputs: never cached, so the smoke tests run on every build.
+  add_step verify "" --inputs "$PREFIX/bin/qpdf"
+
+  /bin/mkdir -p "$(/usr/bin/dirname "$_playlist")" || fail "cannot create the playlist folder"
+  {
+    echo "["
+    local _i
+    local _last=$(( ${#PLAYLIST_STEPS[@]} - 1 ))
+    for (( _i = 0; _i <= _last; _i++ )); do
+      printf '%s' "${PLAYLIST_STEPS[_i]}"
+      if [[ $_i -lt $_last ]]; then echo ","; else echo; fi
+    done
+    echo "]"
+  } > "$_playlist" || fail "cannot write the playlist: $_playlist"
+  echo "  Playlist written: $_playlist (${#PLAYLIST_STEPS[@]} steps)"
+}
+
+# replay expands ${VAR} in every path it is handed and treats an unresolvable
+# one as an error, so a literal "${" in a build path would break the playlist.
+_check_paths_for_variable_syntax() {
+  local _p
+  for _p in "$WORK_DIR" "$SCRIPT_PATH" "$NASM_BIN"; do
+    case "$_p" in
+      *'${'*) fail "path contains \${...}, which replay would try to expand: $_p" ;;
+    esac
+  done
+}
+
+# Finds replay. <method> is replay_bootstrap.sh's: "path" accepts only an
+# installed replay (REPLAY_BIN, PATH, or one bootstrapped into ./tools before);
+# auto, pkg and source install one into ./tools when there is none. <log> is
+# where the bootstrap's messages go: a file when replay is only being looked
+# for, empty (this script's stderr) when it was asked for and its installation
+# should be seen. Not /dev/stderr: reopening it fails when stderr is a socket or
+# under a sandbox, which would read as "no replay".
+# Sets REPLAY_BIN; returns 1 when there is no usable replay.
+_find_replay() { # <method> <log>
+  local _bootstrap="$SCRIPT_DIR/replay_bootstrap.sh"
+  [[ -f "$_bootstrap" ]] || return 1
+  local _found
+  if [[ -n "$2" ]]; then
+    _found="$(/bin/bash "$_bootstrap" --min-version="$REPLAY_MIN_VERSION" \
+              --tools-dir="$WORK_DIR/tools" --method="$1" 2>"$2")"
+  else
+    _found="$(/bin/bash "$_bootstrap" --min-version="$REPLAY_MIN_VERSION" \
+              --tools-dir="$WORK_DIR/tools" --method="$1")"
+  fi
+  local _status=$?
+  if [[ $_status -ne 0 || -z "$_found" || ! -x "$_found" ]]; then
+    return 1
+  fi
+  REPLAY_BIN="$_found"
+  return 0
+}
+
+build_with_replay() {
+  resolve_versions
+  plat_prepare_host
+  print_versions
+  # NASM is found or built here, before the playlist, so the x86_64
+  # libjpeg-turbo step can be handed a concrete assembler and declare it.
+  prepare_nasm
+  _check_paths_for_variable_syntax
+
+  local _playlist="$PREFIX/build-playlist.json"
+  local _cache_dir="$WORK_DIR/.replay-cache"
+
+  echo "=== Generating playlist ==="
+  generate_playlist "$_playlist"
+
+  # Stop at the first failure: a build is a dependency chain, and letting later
+  # steps run against a half-built tree only buries the real error.
+  local _args=(--stop-on-error)
+  if [[ $REPLAY_CACHE -eq 1 ]]; then
+    _args+=(--cache --cache-dir "$_cache_dir")
+    [[ $REPLAY_CACHE_REFRESH -eq 1 ]] && _args+=(--cache-refresh)
+  fi
+  [[ $REPLAY_SERIAL -eq 1 ]] && _args+=(--serial)
+  [[ $REPLAY_VERBOSE -eq 1 ]] && _args+=(--verbose)
+  [[ $REPLAY_DRY_RUN -eq 1 ]] && _args+=(--dry-run)
+  [[ -n "$REPLAY_MAX_TASKS" ]] && _args+=(--max-tasks "$REPLAY_MAX_TASKS")
+
+  echo ""
+  echo "=== Executing playlist ==="
+  echo "  $REPLAY_BIN ${_args[*]} $_playlist"
+  echo ""
+  "$REPLAY_BIN" "${_args[@]}" "$_playlist"
+  local _status=$?
+  if [[ $_status -ne 0 ]]; then
+    echo ""
+    fail "Playlist execution failed (replay exit $_status)"
+  fi
+  if [[ $REPLAY_DRY_RUN -eq 1 ]]; then
+    echo ""
+    echo "Dry run only - nothing was built."
+  fi
+}
+
+# ===================== MAIN =====================
+if [[ -n "$TASK" ]]; then
+  run_task
+  exit $?
 fi
 
-# ===================== FINAL REPORT =====================
-_qpdf_size="$(plat_file_size "$PREFIX/bin/qpdf")"
-echo ""
-echo "========================================"
-echo "✅ Build completed successfully!"
-echo "Binary location : $PREFIX/bin/qpdf"
-echo "Architecture    : $ARCH"
-echo "Size            : ${_qpdf_size:-unknown} bytes"
-echo ""
-plat_print_linkage "$PREFIX/bin/qpdf"
-plat_final_notes
-echo "========================================"
+# REPLAY_BIN is not cleared before the lookup: a REPLAY_BIN exported by the
+# caller names the replay to use, and replay_bootstrap.sh reads it from the
+# environment (clearing an exported variable would hand it an empty value).
+case "$ENGINE" in
+  replay)
+    _find_replay "$REPLAY_BOOTSTRAP_METHOD" ""
+    if [[ $? -ne 0 ]]; then
+      /bin/rmdir "$WORK_DIR/tools" 2>/dev/null
+      fail "--use-replay: no replay $REPLAY_MIN_VERSION or newer could be found or installed (--replay-bootstrap=$REPLAY_BOOTSTRAP_METHOD)"
+    fi
+    ;;
+  auto)
+    # Only an installed replay; installing one is what --use-replay is for.
+    _find_replay path "$WORK_DIR/.replay-bootstrap.log"
+    _status=$?
+    # The bootstrap creates the tools folder even when it only looks; leave
+    # none behind when nothing was ever installed there (rmdir keeps a
+    # non-empty one).
+    /bin/rmdir "$WORK_DIR/tools" 2>/dev/null
+    if [[ $_status -ne 0 ]]; then
+      # A REPLAY_BIN set by the caller is an explicit request: report why it
+      # cannot be used instead of quietly building without replay.
+      if [[ -n "$REPLAY_BIN" ]]; then
+        /bin/cat "$WORK_DIR/.replay-bootstrap.log" 2>/dev/null
+        fail "REPLAY_BIN=$REPLAY_BIN is not a usable replay $REPLAY_MIN_VERSION or newer (unset it to build without replay)"
+      fi
+      REPLAY_BIN=""
+    fi
+    ;;
+  sequential) REPLAY_BIN="" ;;
+  *) fail "Internal error: unknown engine $ENGINE" ;;
+esac
+
+if [[ -z "$REPLAY_BIN" ]] && [[ $REPLAY_DRY_RUN -eq 1 || $REPLAY_CACHE_REFRESH -eq 1 || $REPLAY_SERIAL -eq 1 || $REPLAY_VERBOSE -eq 1 || $REPLAY_CACHE -eq 0 || -n "$REPLAY_MAX_TASKS" ]]; then
+  if [[ "$ENGINE" == "sequential" ]]; then
+    fail "--no-replay cannot be combined with the --replay-* options"
+  fi
+  fail "the --replay-* options need replay, which is not installed$(plat_replay_install_hint)"
+fi
+
+_ensure_dir "$PREFIX"
+_ensure_dir "$SOURCES_DIR"
+
+if [[ -n "$REPLAY_BIN" ]]; then
+  echo "Build engine: replay ($REPLAY_BIN)"
+  build_with_replay
+else
+  if [[ "$ENGINE" == "auto" ]]; then
+    echo "Build engine: sequential (no replay $REPLAY_MIN_VERSION or newer installed$(plat_replay_install_hint))"
+  else
+    echo "Build engine: sequential"
+  fi
+  build_sequential
+fi

@@ -1,7 +1,7 @@
 {
   "COMMAND_LIST": [
     {
-      "REQUIRED_OMC_VERSION": "5.1",
+      "REQUIRED_OMC_VERSION": "6.0",
       "NEXT_COMMAND_ID": "QuickPDF.new",
       "EXECUTION_MODE": "exe_script_file",
       "MULTIPLE_OBJECT_SETTINGS": {
