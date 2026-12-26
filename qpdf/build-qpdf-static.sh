@@ -1,34 +1,46 @@
 #!/bin/bash
 # ================================================
-# Build qpdf + dependencies statically for macOS
-# Supports: arm64, x86_64, universal
+# Build qpdf + dependencies statically, on macOS or Linux.
+#   macOS: arm64, x86_64, or universal (both, merged with lipo)
+#   Linux: this machine's architecture (aarch64 or x86_64)
+# zlib, libjpeg-turbo and OpenSSL are built from source and linked statically.
 # Versions default to "auto" (latest stable via GitHub API).
+# What differs between the systems lives in platform/darwin.sh and
+# platform/linux.sh; this script calls only their plat_* functions.
 # ================================================
+
+SCRIPT_DIR="$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/platform/platform.sh" ]]; then
+  echo "❌ platform/platform.sh not found beside this script"
+  exit 1
+fi
+source "$SCRIPT_DIR/platform/platform.sh"
 
 ZLIB_VERSION="auto"
 JPEG_VERSION="auto"
 OPENSSL_VERSION="auto"
 QPDF_VERSION="auto"
 NASM_VERSION="auto"
-ARCH="universal"
+ARCH="$(plat_default_arch)"
 
 show_help() {
   cat <<EOF
 Usage: $0 [OPTIONS]
 
 Options:
-  --arch=ARCH                  Architecture: universal, arm64, or x86_64 (default: universal)
+  --arch=ARCH                  Architecture: $(plat_arch_help)
   --zlib-version=VERSION       zlib version (default: auto-detect latest stable)
   --jpeg-version=VERSION       libjpeg-turbo version (default: auto-detect latest stable)
   --openssl-version=VERSION    OpenSSL version (default: auto-detect latest stable)
   --qpdf-version=VERSION       qpdf version (default: auto-detect latest stable)
   --nasm-version=VERSION       NASM version for x86_64 SIMD (default: auto-detect latest stable)
+  --glibc-floor=VERSION        Linux only: newest glibc the binary may need (default: 2.41, Debian 13)
   --help                       Show this help message
 
 Examples:
   $0
   $0 --arch=arm64
-  $0 --qpdf-version=12.4.4 --arch=universal
+  $0 --qpdf-version=12.4.4
 EOF
   exit 0
 }
@@ -42,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --openssl-version=*) OPENSSL_VERSION="${1#*=}" ;;
     --qpdf-version=*)   QPDF_VERSION="${1#*=}" ;;
     --nasm-version=*)   NASM_VERSION="${1#*=}" ;;
+    --glibc-floor=*)    plat_glibc_floor_option "${1#*=}" || exit 1 ;;
     *)
       echo "Unknown option: $1"
       show_help
@@ -50,35 +63,41 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-if [[ "$ARCH" != "arm64" && "$ARCH" != "x86_64" && "$ARCH" != "universal" ]]; then
-  echo "❌ Error: --arch must be arm64, x86_64 or universal"
+plat_validate_arch "$ARCH" || exit 1
+
+# The architectures built and linked into the one binary: two for a macOS
+# universal build, one everywhere else. Every dependency is built once per
+# slice; with more than one, the per-slice libraries are merged afterwards.
+SLICES="$(plat_target_archs "$ARCH")"
+SLICE_COUNT=0
+CMAKE_ARCHS=""
+NEEDS_NASM=0
+for _slice in $SLICES; do
+  SLICE_COUNT=$((SLICE_COUNT + 1))
+  CMAKE_ARCHS="${CMAKE_ARCHS:+$CMAKE_ARCHS;}$_slice"
+  # libjpeg-turbo's x86_64 SIMD kernels are NASM sources.
+  [[ "$_slice" == "x86_64" ]] && NEEDS_NASM=1
+done
+unset _slice
+if [[ $SLICE_COUNT -eq 0 ]]; then
+  echo "❌ Internal error: no architectures to build for --arch=$ARCH"
   exit 1
 fi
 
-# Set architectures for CMake
-if [[ "$ARCH" == "universal" ]]; then
-  CMAKE_ARCHS="arm64;x86_64"
-elif [[ "$ARCH" == "arm64" ]]; then
-  CMAKE_ARCHS="arm64"
-else
-  CMAKE_ARCHS="x86_64"
-fi
-
 PREFIX="$(pwd)/qpdf-static-$ARCH"
-BUILD_JOBS=$(/usr/sbin/sysctl -n hw.logicalcpu)
+BUILD_JOBS="$(plat_cpu_count)"
+if ! [[ "$BUILD_JOBS" =~ ^[0-9]+$ ]] || [[ "$BUILD_JOBS" -lt 1 ]]; then
+  BUILD_JOBS=2
+fi
 
 mkdir -p sources "$PREFIX"
 cd sources
+if [[ $? -ne 0 ]]; then echo "❌ Cannot enter $(pwd)/sources"; exit 1; fi
 SOURCES_DIR="$(pwd)"
 
 # CMake detection
-if [[ -x "/Applications/CMake.app/Contents/bin/cmake" ]]; then
-  CMAKE="/Applications/CMake.app/Contents/bin/cmake"
-elif [[ -x "/usr/local/bin/cmake" ]]; then
-  CMAKE="/usr/local/bin/cmake"
-elif [[ -x "/opt/homebrew/bin/cmake" ]]; then
-  CMAKE="/opt/homebrew/bin/cmake"
-else
+CMAKE="$(plat_find_cmake)"
+if [[ -z "$CMAKE" ]]; then
   echo "❌ CMake not found. Please install CMake first."
   exit 1
 fi
@@ -92,10 +111,12 @@ download() {
     echo "⬇️  Downloading: $output"
 
     local i
+    local size
     for i in {1..3}; do
         /usr/bin/curl -L --fail --silent --show-error -o "$output" "$url"
         if [[ $? -eq 0 ]]; then
-            local size=$(/usr/bin/stat -f %z "$output" 2>/dev/null || /usr/bin/stat -c %s "$output" 2>/dev/null)
+            size="$(plat_file_size "$output")"
+            [[ "$size" =~ ^[0-9]+$ ]] || size=0
             echo "   ✓ Downloaded ($((size/1024)) KB)"
             return 0
         else
@@ -103,6 +124,9 @@ download() {
             sleep 2
         fi
     done
+    # A partial file would otherwise pass the "already downloaded" test of the
+    # next run, or of a fallback URL, and fail only at extraction.
+    /bin/rm -f "$output"
     echo "❌ Failed to download $url"
     return 1
 }
@@ -228,7 +252,7 @@ echo "=== Resolving component versions ==="
 [[ "$OPENSSL_VERSION" == "auto" ]] && detect_latest_openssl
 [[ "$QPDF_VERSION"    == "auto" ]] && detect_latest_qpdf
 if [[ "$NASM_VERSION" == "auto" ]]; then
-  if [[ "$ARCH" == "universal" || "$ARCH" == "x86_64" ]]; then
+  if [[ $NEEDS_NASM -eq 1 ]]; then
     detect_latest_nasm
   else
     NASM_VERSION="3.02"
@@ -236,41 +260,10 @@ if [[ "$NASM_VERSION" == "auto" ]]; then
 fi
 echo ""
 
-# ===================== ROSETTA / HOST CAPABILITY =====================
-# Building an x86_64 slice needs no Rosetta: clang cross-compiles, and the NASM
-# assembler is built for the host above. Rosetta only decides whether this host
-# can EXECUTE an x86_64 binary, which is what the smoke tests need to exercise
-# the x86_64 slice functionally rather than just inspect it.
-HOST_ARCH="$(/usr/bin/uname -m)"
-
-_rosetta_available() {
-  /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null
-  return $?
-}
-
-_rosetta_instructions() {
-  # $1 = indent, so the block lines up with whatever notice introduces it.
-  local _i="${1:-        }"
-  echo "${_i}Rosetta lets this Apple silicon host run x86_64 binaries. Install it with:"
-  echo "${_i}    sudo softwareupdate --install-rosetta --agree-to-license"
-  echo "${_i}The build itself does not need it; only the x86_64 functional tests do."
-}
-
-ROSETTA_OK=0
-if [[ "$HOST_ARCH" == "arm64" ]]; then
-  _rosetta_available
-  if [[ $? -eq 0 ]]; then
-    ROSETTA_OK=1
-  fi
-fi
-
-if [[ "$HOST_ARCH" == "arm64" && "$ARCH" != "arm64" && $ROSETTA_OK -eq 0 ]]; then
-  echo "NOTE: Rosetta is not installed on this arm64 host."
-  echo "      The x86_64 slice will still be built and linked, but it cannot be executed"
-  echo "      here, so its functional smoke tests will be skipped."
-  _rosetta_instructions "      "
-  echo ""
-fi
+# ===================== HOST CAPABILITY =====================
+# Sets HOST_ARCH (and on macOS ROSETTA_OK), and announces what this host cannot
+# test before the long build starts.
+plat_prepare_host
 
 echo "=== Building qpdf $QPDF_VERSION ($ARCH) statically ==="
 echo "Using versions:"
@@ -283,8 +276,17 @@ echo ""
 # ===================== DOWNLOAD SOURCES =====================
 echo "=== Downloading sources ==="
 
-[[ ! -f "zlib-${ZLIB_VERSION}.tar.gz" ]] && \
-  { download "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" "zlib-${ZLIB_VERSION}.tar.gz" || exit 1; }
+# zlib.net keeps every release under fossils/; GitHub carries the same tarball
+# as a release asset, and is the only one of the two reachable from build
+# machines whose network allows GitHub alone.
+if [[ ! -f "zlib-${ZLIB_VERSION}.tar.gz" ]]; then
+  download "https://zlib.net/fossils/zlib-${ZLIB_VERSION}.tar.gz" "zlib-${ZLIB_VERSION}.tar.gz"
+  if [[ $? -ne 0 ]]; then
+    echo "   Trying the GitHub release instead"
+    download "https://github.com/madler/zlib/releases/download/v${ZLIB_VERSION}/zlib-${ZLIB_VERSION}.tar.gz" \
+             "zlib-${ZLIB_VERSION}.tar.gz" || exit 1
+  fi
+fi
 [[ ! -f "libjpeg-turbo-${JPEG_VERSION}.tar.gz" ]] && \
   { download "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/${JPEG_VERSION}.tar.gz" \
              "libjpeg-turbo-${JPEG_VERSION}.tar.gz" || exit 1; }
@@ -300,7 +302,7 @@ echo "=== Downloading sources ==="
 # The prebuilt macOS binaries on nasm.us are x86_64-only and therefore need
 # Rosetta, which is absent on recent macOS releases on Apple silicon. Build nasm
 # from source instead: nasm is a cross-assembler, so a host-native build emits
-# macho64 x86_64 objects for the x86_64 slice without any emulation.
+# x86_64 objects for the x86_64 slice without any emulation.
 NASM_BIN=""
 
 _nasm_runs() {
@@ -336,7 +338,7 @@ _build_nasm_from_source() {
   fi
 
   local _log="$_src_root/build.log"
-  echo "   Building NASM ${NASM_VERSION} from source for $(/usr/bin/uname -m)..."
+  echo "   Building NASM ${NASM_VERSION} from source for $HOST_ARCH..."
   cd "$_src_dir"
   if [[ $? -ne 0 ]]; then
     echo "   WARNING: $_tarball did not extract to $_src_dir"
@@ -378,7 +380,7 @@ _find_or_build_nasm() {
   local _candidate
   local _path_nasm
   _path_nasm="$(command -v nasm 2>/dev/null)"
-  for _candidate in "$_path_nasm" /opt/homebrew/bin/nasm /usr/local/bin/nasm; do
+  for _candidate in "$_path_nasm" /opt/homebrew/bin/nasm /usr/local/bin/nasm /usr/bin/nasm; do
     _nasm_runs "$_candidate"
     if [[ $? -eq 0 ]]; then
       NASM_BIN="$_candidate"
@@ -391,7 +393,7 @@ _find_or_build_nasm() {
   return $?
 }
 
-if [[ "$ARCH" == "universal" || "$ARCH" == "x86_64" ]]; then
+if [[ $NEEDS_NASM -eq 1 ]]; then
   _find_or_build_nasm
   if [[ -n "$NASM_BIN" ]]; then
     echo "   NASM: $NASM_BIN ($("$NASM_BIN" -v 2>/dev/null))"
@@ -415,12 +417,49 @@ echo "=== Extracting archives ==="
 echo "=== Building dependencies ==="
 
 DEPS_PREFIX="$PREFIX/deps"
-DEPLOYMENT_TARGET="11.0"
-export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+
+# Where one slice of a dependency is installed. With a single slice that is the
+# final location; with several, each goes to its own folder and _merge_slices
+# combines them into the final one.
+_slice_prefix() { # <dependency> <slice>
+  if [[ $SLICE_COUNT -gt 1 ]]; then
+    echo "$DEPS_PREFIX/$1-$2"
+  else
+    echo "$DEPS_PREFIX/$1"
+  fi
+}
+
+# Merges each named static library of every slice into $DEPS_PREFIX/<dep>/lib,
+# and takes the headers from the first slice (they do not differ by slice).
+_merge_slices() { # <dependency> <library file>...
+  local _dep="$1"
+  shift
+  [[ $SLICE_COUNT -gt 1 ]] || return 0
+  /bin/mkdir -p "$DEPS_PREFIX/$_dep/lib"
+  if [[ $? -ne 0 ]]; then echo "❌ Cannot create $DEPS_PREFIX/$_dep/lib"; return 1; fi
+  local _lib
+  local _slice
+  local _inputs
+  local _first=""
+  for _lib in "$@"; do
+    _inputs=()
+    for _slice in $SLICES; do
+      _inputs+=("$DEPS_PREFIX/$_dep-$_slice/lib/$_lib")
+      [[ -z "$_first" ]] && _first="$_slice"
+    done
+    plat_merge_static_lib "$DEPS_PREFIX/$_dep/lib/$_lib" "${_inputs[@]}"
+    if [[ $? -ne 0 ]]; then echo "❌ Merging $_lib failed"; return 1; fi
+  done
+  /bin/rm -rf "$DEPS_PREFIX/$_dep/include"
+  /bin/cp -R "$DEPS_PREFIX/$_dep-$_first/include" "$DEPS_PREFIX/$_dep/"
+  if [[ $? -ne 0 ]]; then echo "❌ Copying the $_dep headers failed"; return 1; fi
+  return 0
+}
 
 # ===================== ZLIB =====================
 echo "🔨 Building zlib ${ZLIB_VERSION}..."
 cd "zlib-${ZLIB_VERSION}"
+if [[ $? -ne 0 ]]; then echo "❌ zlib source folder missing"; exit 1; fi
 
 _zlib_clean() {
   # Object files left behind by an aborted run carry the wrong architecture and
@@ -430,45 +469,37 @@ _zlib_clean() {
   fi
 }
 
-if [[ "$ARCH" == "universal" ]]; then
+for _slice in $SLICES; do
   _zlib_clean
-  CFLAGS="-fPIC -arch arm64 -mmacosx-version-min=$DEPLOYMENT_TARGET" \
-    ./configure --static --prefix="$DEPS_PREFIX/zlib-arm64" || { echo "❌ zlib arm64 configure failed"; exit 1; }
-  /usr/bin/make -j$BUILD_JOBS && /usr/bin/make install || { echo "❌ zlib arm64 build failed"; exit 1; }
-
-  _zlib_clean
-  CFLAGS="-fPIC -arch x86_64 -mmacosx-version-min=$DEPLOYMENT_TARGET" \
-    ./configure --static --prefix="$DEPS_PREFIX/zlib-x86" || { echo "❌ zlib x86_64 configure failed"; exit 1; }
-  /usr/bin/make -j$BUILD_JOBS && /usr/bin/make install || { echo "❌ zlib x86_64 build failed"; exit 1; }
-
-  mkdir -p "$DEPS_PREFIX/zlib/lib"
-  /usr/bin/lipo -create "$DEPS_PREFIX/zlib-arm64/lib/libz.a" "$DEPS_PREFIX/zlib-x86/lib/libz.a" \
-    -output "$DEPS_PREFIX/zlib/lib/libz.a"
-  if [[ $? -ne 0 ]]; then echo "❌ zlib lipo failed"; exit 1; fi
-  cp -R "$DEPS_PREFIX/zlib-arm64/include" "$DEPS_PREFIX/zlib/"
-else
-  _zlib_clean
-  CFLAGS="-fPIC -arch $ARCH -mmacosx-version-min=$DEPLOYMENT_TARGET" \
-    ./configure --static --prefix="$DEPS_PREFIX/zlib" || { echo "❌ zlib configure failed"; exit 1; }
-  /usr/bin/make -j$BUILD_JOBS && /usr/bin/make install || { echo "❌ zlib build failed"; exit 1; }
-fi
+  # -O3 explicitly: zlib's configure adds its default -O3 only when CFLAGS is
+  # unset, so passing any CFLAGS would otherwise build it unoptimized.
+  CFLAGS="-O3 -fPIC $(plat_c_arch_flags "$_slice")" \
+    ./configure --static --prefix="$(_slice_prefix zlib "$_slice")"
+  if [[ $? -ne 0 ]]; then echo "❌ zlib $_slice configure failed"; exit 1; fi
+  /usr/bin/make -j$BUILD_JOBS && /usr/bin/make install
+  if [[ $? -ne 0 ]]; then echo "❌ zlib $_slice build failed"; exit 1; fi
+done
+_merge_slices zlib libz.a || exit 1
 
 cd ..
 
 # ===================== LIBJPEG-TURBO =====================
-# libjpeg-turbo (special handling for universal)
 echo "🔨 Building libjpeg-turbo ${JPEG_VERSION}..."
 cd "libjpeg-turbo-${JPEG_VERSION}"
+if [[ $? -ne 0 ]]; then echo "❌ libjpeg-turbo source folder missing"; exit 1; fi
 
 _jpeg_build() {
-  # $1 = build dir, $2 = arch, $3 = install prefix, remaining args = extra CMake flags
+  # $1 = build dir, $2 = slice, $3 = install prefix, remaining args = extra CMake flags
   local _dir="$1" _arch="$2" _prefix="$3"
   shift 3
+  plat_cmake_arch_args "$_arch"
+  # CMAKE_INSTALL_LIBDIR=lib: libjpeg-turbo would install into lib64 on 64-bit
+  # Linux, and the qpdf step below names lib/libjpeg.a.
   "$CMAKE" -B "$_dir" -G "Unix Makefiles" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$_prefix" \
-    -DCMAKE_OSX_ARCHITECTURES="$_arch" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    "${PLAT_CMAKE_ARGS[@]}" \
     -DENABLE_SHARED=OFF -DENABLE_STATIC=ON \
     "$@"
   if [[ $? -ne 0 ]]; then
@@ -488,51 +519,31 @@ _jpeg_build() {
   return 0
 }
 
-if [[ "$ARCH" == "universal" ]]; then
-    echo "   Building libjpeg-turbo for arm64 and x86_64 separately..."
-
-    # arm64: SIMD uses the built-in Neon intrinsics, no external assembler needed.
-    _jpeg_build build-arm64 arm64 "$DEPS_PREFIX/jpeg-arm64"
-    if [[ $? -ne 0 ]]; then exit 1; fi
-
-    # x86_64: the SIMD kernels are NASM sources, so they need a runnable assembler.
-    # An array keeps a NASM path with spaces as one argument. WITH_SIMD is set
-    # explicitly in both branches because a cached WITH_SIMD=0 from an earlier
-    # run without NASM would otherwise stick in build-x86/CMakeCache.txt.
-    X86_SIMD_FLAGS=()
-    if [[ -n "$NASM_BIN" ]]; then
-      X86_SIMD_FLAGS=("-DWITH_SIMD=1" "-DCMAKE_ASM_NASM_COMPILER=$NASM_BIN")
-    else
-      X86_SIMD_FLAGS=("-DWITH_SIMD=0")
-    fi
-    _jpeg_build build-x86 x86_64 "$DEPS_PREFIX/jpeg-x86" "${X86_SIMD_FLAGS[@]}"
-    if [[ $? -ne 0 ]]; then exit 1; fi
-
-    # Combine with lipo
-    mkdir -p "$DEPS_PREFIX/jpeg/lib"
-    /usr/bin/lipo -create "$DEPS_PREFIX/jpeg-arm64/lib/libjpeg.a" "$DEPS_PREFIX/jpeg-x86/lib/libjpeg.a" \
-            -output "$DEPS_PREFIX/jpeg/lib/libjpeg.a"
-    if [[ $? -ne 0 ]]; then echo "❌ libjpeg lipo failed"; exit 1; fi
-    cp -R "$DEPS_PREFIX/jpeg-arm64/include" "$DEPS_PREFIX/jpeg/"
-
-else
-    # Single architecture build. Per-arch build dir for the same reason as qpdf
-    # below: a CMake cache from an --arch=x86_64 run must not feed an arm64 run.
-    JPEG_SIMD_FLAGS=()
-    if [[ "$ARCH" == "x86_64" && -z "$NASM_BIN" ]]; then
-      JPEG_SIMD_FLAGS=("-DWITH_SIMD=0")
-    elif [[ "$ARCH" == "x86_64" ]]; then
-      JPEG_SIMD_FLAGS=("-DWITH_SIMD=1" "-DCMAKE_ASM_NASM_COMPILER=$NASM_BIN")
-    fi
-    _jpeg_build "build-$ARCH" "$ARCH" "$DEPS_PREFIX/jpeg" "${JPEG_SIMD_FLAGS[@]}"
-    if [[ $? -ne 0 ]]; then exit 1; fi
-fi
+for _slice in $SLICES; do
+  # x86_64: the SIMD kernels are NASM sources, so they need a runnable
+  # assembler. arm64/aarch64 SIMD uses Neon intrinsics, no assembler needed.
+  # An array keeps a NASM path with spaces as one argument. WITH_SIMD is set
+  # explicitly because a cached WITH_SIMD=0 from an earlier run without NASM
+  # would otherwise stick in the build folder's CMakeCache.txt. One build folder
+  # per slice: a CMake cache from another architecture must not be reused.
+  JPEG_SIMD_FLAGS=()
+  if [[ "$_slice" == "x86_64" && -n "$NASM_BIN" ]]; then
+    JPEG_SIMD_FLAGS=("-DWITH_SIMD=1" "-DCMAKE_ASM_NASM_COMPILER=$NASM_BIN")
+  elif [[ "$_slice" == "x86_64" ]]; then
+    JPEG_SIMD_FLAGS=("-DWITH_SIMD=0")
+  fi
+  _jpeg_build "build-$_slice" "$_slice" "$(_slice_prefix jpeg "$_slice")" \
+    ${JPEG_SIMD_FLAGS[@]+"${JPEG_SIMD_FLAGS[@]}"}
+  if [[ $? -ne 0 ]]; then exit 1; fi
+done
+_merge_slices jpeg libjpeg.a || exit 1
 
 cd ..
 
 # ===================== OPENSSL =====================
 echo "🔨 Building OpenSSL ${OPENSSL_VERSION}..."
 cd "openssl-${OPENSSL_VERSION}"
+if [[ $? -ne 0 ]]; then echo "❌ OpenSSL source folder missing"; exit 1; fi
 OPENSSL_SRC="$(pwd)"
 
 _openssl_build() {
@@ -555,14 +566,18 @@ _openssl_build() {
   # AES-128, which is what most producers (including macOS PDFKit) still emit.
   # providers/build.info only compiles the legacy provider *into* libcrypto when
   # the `module` option is disabled; `no-shared` alone does not do that, so the
-  # provider is emitted as lib/ossl-modules/legacy.dylib instead. A statically
-  # linked qpdf then has no way to load it and dies with "unable to load openssl
-  # legacy provider" on any such file. no-module makes legacy built-in, which also
-  # registers it in ossl_predefined_providers so OSSL_PROVIDER_load(ctx,"legacy")
-  # resolves without a module file on disk.
+  # provider is emitted as lib/ossl-modules/legacy.dylib (legacy.so on Linux)
+  # instead. A statically linked qpdf then has no way to load it and dies with
+  # "unable to load openssl legacy provider" on any such file. no-module makes
+  # legacy built-in, which also registers it in ossl_predefined_providers so
+  # OSSL_PROVIDER_load(ctx,"legacy") resolves without a module file on disk.
+  #
+  # --libdir=lib: OpenSSL installs into lib64 on x86_64 Linux, and the qpdf
+  # step below and the legacy-provider check name lib/libcrypto.a.
+  plat_openssl_args
   /usr/bin/perl "$OPENSSL_SRC/Configure" "$_target" no-shared no-module no-tests no-apps no-docs \
-    -mmacosx-version-min="$DEPLOYMENT_TARGET" \
-    --prefix="$_prefix" --openssldir="$_prefix"
+    ${PLAT_OPENSSL_ARGS[@]+"${PLAT_OPENSSL_ARGS[@]}"} \
+    --prefix="$_prefix" --openssldir="$_prefix" --libdir=lib
   if [[ $? -ne 0 ]]; then echo "❌ OpenSSL Configure failed ($_target)"; exit 1; fi
 
   /usr/bin/make -j$BUILD_JOBS
@@ -583,27 +598,19 @@ _openssl_build() {
   cd "$OPENSSL_SRC"
 }
 
-if [[ "$ARCH" == "universal" ]]; then
-  _openssl_build darwin64-arm64-cc  "$DEPS_PREFIX/openssl-arm64" build-arm64
-  _openssl_build darwin64-x86_64-cc "$DEPS_PREFIX/openssl-x86"   build-x86
-
-  mkdir -p "$DEPS_PREFIX/openssl/lib"
-  /usr/bin/lipo -create "$DEPS_PREFIX/openssl-arm64/lib/libssl.a"   "$DEPS_PREFIX/openssl-x86/lib/libssl.a"   -output "$DEPS_PREFIX/openssl/lib/libssl.a"
-  if [[ $? -ne 0 ]]; then echo "❌ libssl lipo failed"; exit 1; fi
-  /usr/bin/lipo -create "$DEPS_PREFIX/openssl-arm64/lib/libcrypto.a" "$DEPS_PREFIX/openssl-x86/lib/libcrypto.a" -output "$DEPS_PREFIX/openssl/lib/libcrypto.a"
-  if [[ $? -ne 0 ]]; then echo "❌ libcrypto lipo failed"; exit 1; fi
-  cp -R "$DEPS_PREFIX/openssl-arm64/include" "$DEPS_PREFIX/openssl/"
-elif [[ "$ARCH" == "arm64" ]]; then
-  _openssl_build darwin64-arm64-cc "$DEPS_PREFIX/openssl" build-arm64
-else
-  _openssl_build darwin64-x86_64-cc "$DEPS_PREFIX/openssl" build-x86
-fi
+for _slice in $SLICES; do
+  _target="$(plat_openssl_target "$_slice")"
+  if [[ -z "$_target" ]]; then echo "❌ No OpenSSL target for $_slice"; exit 1; fi
+  _openssl_build "$_target" "$(_slice_prefix openssl "$_slice")" "build-$_slice"
+done
+_merge_slices openssl libssl.a libcrypto.a || exit 1
 
 cd ..
 
 # ===================== QPDF =====================
 echo "🔨 Building qpdf ${QPDF_VERSION}..."
 cd "qpdf-${QPDF_VERSION}"
+if [[ $? -ne 0 ]]; then echo "❌ qpdf source folder missing"; exit 1; fi
 
 # Per-arch build dir: a CMake cache from a run with different architectures must
 # not be reused, since stale objects of the wrong arch link but do not lipo.
@@ -615,24 +622,26 @@ if [[ $? -ne 0 ]]; then echo "❌ qpdf build directory unavailable: $QPDF_BUILD_
 echo "   Running CMake configuration..."
 # qpdf asks pkg-config for zlib, libjpeg, openssl and gnutls BEFORE it looks at
 # the *_H_PATH / *_LIB_PATH cache variables below. With Homebrew's pkg-config
-# installed that silently picks Homebrew's single-arch dylibs (and turns gnutls
-# on as the default crypto), and the universal link fails for the other arch.
-# An empty PKG_CONFIG_LIBDIR, plus PKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF (CMake
-# would otherwise add <prefix>/lib/pkgconfig for each CMAKE_PREFIX_PATH entry),
-# makes every pkg_check_modules() miss, so the explicit paths win. qpdf ignores OPENSSL_ROOT_DIR; it reads OPENSSL_H_PATH and
-# OPENSSL_LIB_PATH. Implicit crypto is off so an installed gnutls is never used.
-# FindPkgConfig caches a successful lookup and never repeats it, so a cache left
-# by an earlier run that did see Homebrew would keep its dylibs; start clean.
+# installed (or a Linux system's own .pc files) that silently picks the system's
+# shared libraries (and turns gnutls on as the default crypto); on macOS the
+# universal link then fails for the other arch. An empty PKG_CONFIG_LIBDIR,
+# plus PKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF (CMake would otherwise add
+# <prefix>/lib/pkgconfig for each CMAKE_PREFIX_PATH entry), makes every
+# pkg_check_modules() miss, so the explicit paths win. qpdf ignores
+# OPENSSL_ROOT_DIR; it reads OPENSSL_H_PATH and OPENSSL_LIB_PATH. Implicit crypto
+# is off so an installed gnutls is never used. FindPkgConfig caches a
+# successful lookup and never repeats it, so a cache left by an earlier run
+# that did see the system's libraries would keep them; start clean.
 NO_PKGCONFIG_DIR="$DEPS_PREFIX/no-pkgconfig"
 mkdir -p "$NO_PKGCONFIG_DIR"
 /bin/rm -f CMakeCache.txt
+plat_cmake_arch_args "$CMAKE_ARCHS"
 PKG_CONFIG_LIBDIR="$NO_PKGCONFIG_DIR" PKG_CONFIG_PATH="" \
 "$CMAKE" -S .. -B . \
   -G "Unix Makefiles" \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_SHARED_LIBS=OFF \
-  -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-  -DCMAKE_OSX_ARCHITECTURES="$CMAKE_ARCHS" \
+  "${PLAT_CMAKE_ARGS[@]}" \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DCMAKE_PREFIX_PATH="$DEPS_PREFIX/zlib;$DEPS_PREFIX/jpeg;$DEPS_PREFIX/openssl" \
   -DPKG_CONFIG_USE_CMAKE_PREFIX_PATH=OFF \
@@ -673,28 +682,27 @@ trap '/bin/rm -rf "$SMOKE_TMP"' EXIT
 
 _pass=0; _fail=0
 
+# Runs a check; on failure prints the first lines of what it said, so a failed
+# platform check (a disallowed library, a too-new glibc symbol) names itself.
 _check() {
     local desc="$1"; shift
-    if "$@" >/dev/null 2>&1; then
+    local _out
+    _out="$("$@" 2>&1)"
+    local _status=$?
+    if [[ $_status -eq 0 ]]; then
         echo "  ✅ $desc"
         ((_pass++))
     else
         echo "  ❌ $desc"
+        if [[ -n "$_out" ]]; then
+            printf '%s\n' "$_out" | /usr/bin/head -5 | /usr/bin/sed 's/^/      /'
+        fi
         ((_fail++))
     fi
 }
 
-# --- Architecture (static inspection, always possible) ---
-if [[ "$ARCH" == "universal" ]]; then
-    _check "Fat binary contains arm64"  bash -c "/usr/bin/lipo -archs '$QPDF_BIN' | grep -qw arm64"
-    _check "Fat binary contains x86_64" bash -c "/usr/bin/lipo -archs '$QPDF_BIN' | grep -qw x86_64"
-else
-    _check "Architecture is $ARCH" bash -c "/usr/bin/lipo -archs '$QPDF_BIN' 2>/dev/null | grep -qw '$ARCH'"
-fi
-
-# --- Static linking: no references to our build tree ---
-_check "No dynamic refs into build tree" bash -c \
-    "! /usr/bin/otool -L '$QPDF_BIN' | grep -v '^$QPDF_BIN' | grep -qE '(libz|libjpeg|libssl|libcrypto)\\.dylib'"
+# --- Static inspection of the binary (always possible) ---
+plat_inspect_binary "$QPDF_BIN"
 
 # --- Test fixture ---
 # qpdf --empty writes a document with zero pages, and qpdf itself rejects such a
@@ -802,46 +810,9 @@ _pdf_suite() {
     fi
 }
 
-# --- Native slice: a universal binary always has one; a single-arch binary
-#     only if it was built for this host, or can be emulated. ---
-SMOKE_PREFIX=()
-SMOKE_CAN_RUN=1
-if [[ "$ARCH" == "universal" || "$ARCH" == "$HOST_ARCH" ]]; then
-    SMOKE_PREFIX=()
-elif [[ "$ARCH" == "x86_64" && $ROSETTA_OK -eq 1 ]]; then
-    SMOKE_PREFIX=(/usr/bin/arch -x86_64)
-    echo "  NOTE: this is an x86_64 build on an $HOST_ARCH host; testing it under Rosetta."
-else
-    SMOKE_CAN_RUN=0
-fi
-
-if [[ $SMOKE_CAN_RUN -eq 1 ]]; then
-    _pdf_suite "" native "${SMOKE_PREFIX[@]}"
-else
-    echo "  NOTE: this $HOST_ARCH host cannot execute an $ARCH binary, so the functional"
-    echo "        tests were skipped. The binary was built, linked and inspected above."
-    if [[ "$ARCH" == "x86_64" && "$HOST_ARCH" == "arm64" ]]; then
-        _rosetta_instructions
-    else
-        echo "        Run the build's smoke tests on an $ARCH host to verify it."
-    fi
-fi
-
-# --- Second slice of a universal binary: needs emulation, since only one of the
-#     two slices is ever native to this host. ---
-if [[ "$ARCH" == "universal" && "$HOST_ARCH" == "arm64" ]]; then
-    if [[ $ROSETTA_OK -eq 1 ]]; then
-        echo "  --- x86_64 slice, under Rosetta ---"
-        _pdf_suite " [x86_64]" x86_64 /usr/bin/arch -x86_64
-    else
-        echo "  NOTE: the x86_64 slice is present and fully linked, but was not executed:"
-        echo "        Rosetta is not installed, so only the arm64 slice was tested here."
-        _rosetta_instructions
-    fi
-elif [[ "$ARCH" == "universal" && "$HOST_ARCH" == "x86_64" ]]; then
-    echo "  NOTE: the arm64 slice is present and fully linked, but an Intel host cannot"
-    echo "        execute it; only the x86_64 slice was tested here."
-fi
+# Runs _pdf_suite once for every slice this host can execute (macOS: under
+# Rosetta for an x86_64 slice on Apple silicon).
+plat_run_smoke_suites
 
 # --- Summary ---
 echo ""
@@ -853,23 +824,14 @@ else
 fi
 
 # ===================== FINAL REPORT =====================
+_qpdf_size="$(plat_file_size "$PREFIX/bin/qpdf")"
 echo ""
 echo "========================================"
 echo "✅ Build completed successfully!"
 echo "Binary location : $PREFIX/bin/qpdf"
 echo "Architecture    : $ARCH"
-echo "Size            : $(/usr/bin/stat -f %z "$PREFIX/bin/qpdf" 2>/dev/null || echo "unknown") bytes"
+echo "Size            : ${_qpdf_size:-unknown} bytes"
 echo ""
-echo "Linked libraries:"
-/usr/bin/otool -L "$PREFIX/bin/qpdf" 2>/dev/null || echo "otool not available"
-
-# Repeated here on purpose: the same notice is printed before the build, but
-# thousands of compiler lines scroll past in between.
-if [[ "$HOST_ARCH" == "arm64" && "$ARCH" != "arm64" && $ROSETTA_OK -eq 0 ]]; then
-    echo ""
-    echo "NOTE: the x86_64 slice was built and linked but never executed, because"
-    echo "      Rosetta is not installed on this arm64 host."
-    _rosetta_instructions "      "
-    echo "      After installing it, re-run this script to test the x86_64 slice."
-fi
+plat_print_linkage "$PREFIX/bin/qpdf"
+plat_final_notes
 echo "========================================"
