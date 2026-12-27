@@ -1,0 +1,329 @@
+# Release: QuickPDF's Linux archives, QuickPDF-<version>-linux-<arch>.tar.gz with their .sha256, for x86_64 and
+# aarch64, each made and tried on a machine of that architecture.
+#
+#   build   on each architecture, in a Debian 13 container: downloads the released Linux AppletBuilder of
+#           COMMAND_WORKSHOP_VERSION for that architecture, checks it against the checksum pinned
+#           below, installs it with its install.sh (which installs the command-engine and Swift
+#           runtime packages), downloads the sources of qpdf and the libraries linked into it, checks
+#           them the same way, builds and tests qpdf (update_quickpdf.sh, qpdf/build-qpdf-static.sh),
+#           and runs AppletBuilder's make-applet-linux-release.sh on QuickPDF.app: a build (which copies
+#           AppletBuilder's engine into QuickPDF) and the archive, whose install.sh downloads the packages
+#           from the same Command Workshop release. Runs as a user, not root. QuickPDF's own tests are not
+#           run: they need pdfutil and Quartz, so run them on a Mac before a release. Debian 13 has the
+#           oldest C library of the supported systems, which the qpdf build checks for.
+#   check   each architecture's archive, installed with its own install.sh on fresh Debian 13, Ubuntu
+#           26.04 and Fedora 45: the packages are downloaded and checked, QuickPDF is copied in place and
+#           registered, its install-applet.sh --check finds every library and the registration,
+#           its plister (a program of the archive's) reads its Info.plist, and its qpdf encrypts a PDF
+#           and decrypts it again.
+#   attach  with "attach": uploads the archives and their .sha256 files to the GitHub release of the
+#           tag, which must exist; files of the same name are replaced.
+#
+# The ref is a tag such as v1.1, which must be "v" and QuickPDF.app's CFBundleVersion, or a branch for a
+# trial (which cannot be attached). The macOS build is made, signed and notarized on a Mac, and
+# uploaded by hand.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Tag to build, such as v1.1 (it must match QuickPDF.app''s CFBundleVersion), or a branch for a trial'
+        required: true
+        type: string
+      attach:
+        description: 'Upload the Linux archives to the GitHub release of the tag'
+        required: true
+        type: choice
+        default: none
+        options:
+          - none
+          - linux
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref }}
+  cancel-in-progress: false
+
+env:
+  # The Command Workshop release QuickPDF is built with, and the SHA-256 of its Linux AppletBuilder archives
+  # (AppletBuilder-<version>-linux-<arch>.tar.gz.sha256 on the release), pinned here: a file replaced
+  # on the release is refused.
+  COMMAND_WORKSHOP_VERSION: '6.0.1'
+  APPLETBUILDER_SHA256_X86_64: 'a300521f38f089b6ce2efeeffc351bd691162fce7820ba5541e2af2f7d1669fc'
+  APPLETBUILDER_SHA256_AARCH64: 'c5fbc8019a7110ba5e258a88d98f56d25d90658b08e3fb148cea1c21fb57eeb0'
+  # qpdf and the libraries linked into it, with the SHA-256 of their source archives, pinned the same
+  # way. Keep the versions the ones in the macOS build.
+  QPDF_VERSION: '12.4.4'
+  QPDF_SHA256: 'a01a144904e591f075ffb9e9e559efb52996279badd88ac46d662d3bbc5e36ef'
+  ZLIB_VERSION: '1.4'
+  ZLIB_SHA256: '02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584'
+  JPEG_VERSION: '3.2.2'
+  JPEG_SHA256: '4472c52069c5e42ceb073ecf56cfb88c832227c7e04a6d2b53fe32cd47c7e4d9'
+  OPENSSL_VERSION: '4.1.1'
+  OPENSSL_SHA256: 'cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62'
+
+jobs:
+  prepare:
+    name: Read the ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        # Without -e: every command's status is checked where it runs (|| exit 1).
+        shell: bash --noprofile --norc {0}
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      commit: ${{ steps.read.outputs.commit }}
+    steps:
+      # Actions are named by commit, which cannot be moved as a tag can; the comment names its release.
+      # The other jobs check out the commit read here (a full hash), so all of them build what was checked.
+      - name: Check out the ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Read the version and the commit
+        id: read
+        env:
+          REF: ${{ inputs.ref }}
+          ATTACH: ${{ inputs.attach }}
+        run: |
+          # The <string> on the line after <key>CFBundleVersion</key> (the plist is XML)
+          version="$(/usr/bin/sed -n '/<key>CFBundleVersion<\/key>/{n;s/.*<string>\([0-9][0-9.]*\)<\/string>.*/\1/p;}' QuickPDF.app/Contents/Info.plist | /usr/bin/head -n 1)"
+          commit="$(/usr/bin/git rev-parse HEAD)"
+          if [ -z "$version" ] || [ -z "$commit" ]; then
+            echo "::error::cannot read the version ('$version') from QuickPDF.app/Contents/Info.plist or the commit ('$commit')"
+            exit 1
+          fi
+          /usr/bin/git show-ref --verify --quiet "refs/tags/$REF"
+          tagged=$?
+          if [ "$tagged" -eq 0 ] && [ "$REF" != "v$version" ]; then
+            echo "::error::the tag $REF does not match the version $version in QuickPDF.app/Contents/Info.plist (expected v$version)"
+            exit 1
+          fi
+          if [ "$tagged" -ne 0 ] && [ "$ATTACH" != none ]; then
+            echo "::error::$REF is not a tag: only a tag's archives can be attached to a release"
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "commit=$commit"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash --noprofile --norc {0}
+    steps:
+      # The compilers, cmake, make, perl (OpenSSL's build) and nasm (libjpeg-turbo's, on x86_64) for qpdf,
+      # the rest for the archives and the scripts
+      - name: Install the tools
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          tools=(ca-certificates curl tar gzip gawk python3 gcc g++ binutils cmake make perl)
+          if [ "$ARCH" = x86_64 ]; then
+            tools+=(nasm)
+          fi
+          apt-get -q -y -o Dpkg::Use-Pty=0 update || exit 1
+          DEBIAN_FRONTEND=noninteractive apt-get -q -y -o Dpkg::Use-Pty=0 install --no-install-recommends "${tools[@]}" || exit 1
+
+      - name: Check out QuickPDF
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: QuickPDFApp
+          persist-credentials: false
+
+      - name: Get AppletBuilder
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          case "$ARCH" in
+            x86_64) expected="$APPLETBUILDER_SHA256_X86_64" ;;
+            aarch64) expected="$APPLETBUILDER_SHA256_AARCH64" ;;
+            *) echo "::error::unknown architecture $ARCH"; exit 1 ;;
+          esac
+          name="AppletBuilder-$COMMAND_WORKSHOP_VERSION-linux-$ARCH"
+          url="https://github.com/abra-code/OMC/releases/download/v$COMMAND_WORKSHOP_VERSION/$name.tar.gz"
+          /usr/bin/curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error --output "$RUNNER_TEMP/$name.tar.gz" "$url" || exit 1
+          sum="$(/usr/bin/sha256sum "$RUNNER_TEMP/$name.tar.gz" | /usr/bin/cut -d ' ' -f 1)"
+          if [ "$sum" != "$expected" ]; then
+            echo "::error::$name.tar.gz has SHA-256 $sum, not the pinned $expected"
+            exit 1
+          fi
+          /usr/bin/tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP" || exit 1
+          echo "APPLETBUILDER_ARCHIVE_FOLDER=$RUNNER_TEMP/$name" >> "$GITHUB_ENV"
+
+      # As root (the container's user): install.sh installs the packages, then AppletBuilder for the
+      # user the build runs as
+      - name: Install AppletBuilder
+        run: |
+          /usr/sbin/useradd --create-home builder || exit 1
+          "$APPLETBUILDER_ARCHIVE_FOLDER/install.sh" --yes --no-register --to /home/builder/Applications || exit 1
+          # QuickPDF's bundle and qpdf's build scripts where the user can write to them
+          /bin/mkdir -p /home/builder/QuickPDFApp || exit 1
+          /bin/cp -a QuickPDFApp/QuickPDF.app QuickPDFApp/qpdf QuickPDFApp/update_quickpdf.sh /home/builder/QuickPDFApp/ || exit 1
+          /bin/chown -R builder: /home/builder/Applications /home/builder/QuickPDFApp || exit 1
+
+      # Where qpdf/build-qpdf-static.sh keeps its downloads, and under its names: it downloads nothing
+      # that is there
+      - name: Get the sources of qpdf and its libraries
+        run: |
+          sources=/home/builder/QuickPDFApp/qpdf/sources
+          /bin/mkdir -p "$sources" || exit 1
+          get_source() { # <file name> <SHA-256> <URL>
+            /usr/bin/curl --fail --location --proto '=https' --tlsv1.2 --silent --show-error --output "$sources/$1" "$3" || return 1
+            local sum="$(/usr/bin/sha256sum "$sources/$1" | /usr/bin/cut -d ' ' -f 1)"
+            if [ "$sum" != "$2" ]; then
+              echo "::error::$1 has SHA-256 $sum, not the pinned $2"
+              return 1
+            fi
+          }
+          github=https://github.com
+          get_source "qpdf-$QPDF_VERSION.tar.gz" "$QPDF_SHA256" "$github/qpdf/qpdf/releases/download/v$QPDF_VERSION/qpdf-$QPDF_VERSION.tar.gz" || exit 1
+          get_source "zlib-$ZLIB_VERSION.tar.gz" "$ZLIB_SHA256" "$github/madler/zlib/releases/download/v$ZLIB_VERSION/zlib-$ZLIB_VERSION.tar.gz" || exit 1
+          get_source "libjpeg-turbo-$JPEG_VERSION.tar.gz" "$JPEG_SHA256" "$github/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/$JPEG_VERSION.tar.gz" || exit 1
+          get_source "openssl-$OPENSSL_VERSION.tar.gz" "$OPENSSL_SHA256" "$github/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" || exit 1
+          /bin/chown -R builder: "$sources" || exit 1
+
+      # Builds qpdf for this architecture, runs the build's own checks on it (the libraries and C library
+      # it needs, and PDFs written and read), and puts it with the licenses into QuickPDF.app/Contents/Helpers
+      - name: Build qpdf
+        run: |
+          /usr/sbin/runuser -u builder -- /bin/bash --noprofile --norc -c \
+            'cd "$HOME" && ./QuickPDFApp/update_quickpdf.sh --no-replay --qpdf-version="$QPDF_VERSION" --zlib-version="$ZLIB_VERSION" --jpeg-version="$JPEG_VERSION" --openssl-version="$OPENSSL_VERSION"' || exit 1
+
+      - name: Build the applet and make the archive
+        run: |
+          /usr/sbin/runuser -u builder -- /bin/bash --noprofile --norc -c \
+            'cd "$HOME" && "$HOME/Applications/AppletBuilder.app/Contents/Resources/Linux/make-applet-linux-release.sh" --no-tests QuickPDFApp/QuickPDF.app dist' || exit 1
+          /bin/mkdir -p "$RUNNER_TEMP/dist" || exit 1
+          /bin/cp /home/builder/dist/QuickPDF-*.tar.gz /home/builder/dist/QuickPDF-*.tar.gz.sha256 "$RUNNER_TEMP/dist/" || exit 1
+          /bin/ls -l "$RUNNER_TEMP/dist"
+
+      - name: Keep the archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: quickpdf-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist
+          if-no-files-found: error
+
+  check:
+    name: Install on ${{ matrix.system }} (${{ matrix.arch }})
+    needs: [prepare, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        system: ['debian:13', 'ubuntu:26.04', 'fedora:45']
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.system }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash --noprofile --norc {0}
+    steps:
+      # Only what the check itself needs: install.sh installs the rest, as on a user's machine.
+      - name: Install the check's tools
+        run: |
+          if [ -x /usr/bin/apt-get ]; then
+            apt-get -q -y -o Dpkg::Use-Pty=0 update || exit 1
+            DEBIAN_FRONTEND=noninteractive apt-get -q -y -o Dpkg::Use-Pty=0 install --no-install-recommends ca-certificates tar gzip curl || exit 1
+          else
+            # curl only when the image has none: its curl-minimal would conflict with the curl package
+            tools=(tar gzip)
+            if [ ! -x /usr/bin/curl ]; then
+              tools+=(curl)
+            fi
+            dnf -y -q install "${tools[@]}" || exit 1
+          fi
+
+      - name: Get the archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: quickpdf-${{ needs.prepare.outputs.version }}-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist
+
+      - name: Install and check
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cd "$RUNNER_TEMP/dist" || exit 1
+          /usr/bin/sha256sum -c "QuickPDF-$VERSION-linux-$ARCH.tar.gz.sha256" || exit 1
+          /usr/bin/tar -xzf "QuickPDF-$VERSION-linux-$ARCH.tar.gz" || exit 1
+          # As root: the packages are installed without asking; QuickPDF goes to root's ~/Applications and
+          # is registered (app list, Services list) as for a user, which --check counts
+          "./QuickPDF-$VERSION-linux-$ARCH/install.sh" --yes || exit 1
+          app="$HOME/Applications/QuickPDF.app"
+          "$app/Contents/Linux/install-applet.sh" --check || exit 1
+          # A program of the archive's own runs: the engine's plister reads QuickPDF's version
+          read_version="$("$app/Contents/Frameworks/Command.framework/Support/plister" get value "$app/Contents/Info.plist" /CFBundleVersion)"
+          if [ "$read_version" != "$VERSION" ]; then
+            echo "::error::QuickPDF's plister read version '$read_version', expected $VERSION"
+            exit 1
+          fi
+          # Its qpdf runs here: an encrypted PDF made, and decrypted only with its password
+          qpdf="$app/Contents/Helpers/qpdf"
+          work="$(/usr/bin/mktemp -d)" || exit 1
+          "$qpdf" --empty --encrypt --user-password=check-pw --owner-password=check-pw --bits=256 -- "$work/locked.pdf" || exit 1
+          "$qpdf" --password=check-pw --decrypt "$work/locked.pdf" "$work/opened.pdf" || exit 1
+          "$qpdf" --password=wrong --decrypt "$work/locked.pdf" "$work/wrong.pdf" > /dev/null 2>&1
+          status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "::error::QuickPDF's qpdf opened an encrypted PDF with a wrong password"
+            exit 1
+          fi
+          echo "QuickPDF $read_version installed and checked"
+
+  attach:
+    name: Attach to the release
+    if: ${{ inputs.attach != 'none' }}
+    needs: [prepare, build, check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash --noprofile --norc {0}
+    permissions:
+      contents: write
+    steps:
+      - name: Get the archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: quickpdf-${{ needs.prepare.outputs.version }}-linux-*
+          path: ${{ runner.temp }}/release
+          merge-multiple: true
+
+      - name: Upload to the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.ref }}
+        run: |
+          cd "$RUNNER_TEMP/release" || exit 1
+          /usr/bin/sha256sum -c ./*.sha256 || exit 1
+          /usr/bin/gh release upload "$TAG" ./* --clobber -R "$GITHUB_REPOSITORY"

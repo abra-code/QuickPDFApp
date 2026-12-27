@@ -33,6 +33,7 @@ DO_BUILD="yes"
 DO_CODESIGN="yes"
 DO_QPDF="no"          # opt-in; also auto-enabled below when no qpdf is embedded yet
 QPDF_VERSION=""       # empty = let the wrapper auto-detect the latest stable qpdf
+QPDF_LIBRARY_ARGS=()  # versions of the libraries linked into qpdf; none = the latest stable of each
 QPDF_ENGINE_ARG=""    # empty = the wrapper uses replay when it is installed, else builds sequentially
 
 SCRIPT_DIR="$(cd "$(/usr/bin/dirname "$0")" >/dev/null 2>&1 && pwd)"
@@ -45,15 +46,18 @@ while [ $# -gt 0 ]; do
         --skip-build) DO_BUILD="no" ;;
         --with-qpdf) DO_QPDF="yes" ;;
         --qpdf-version=*) DO_QPDF="yes"; QPDF_VERSION="${1#*=}" ;;
+        --zlib-version=*|--jpeg-version=*|--openssl-version=*) DO_QPDF="yes"; QPDF_LIBRARY_ARGS+=("$1") ;;
         --use-replay|--no-replay) QPDF_ENGINE_ARG="$1" ;;
         --identity=*) SIGNING_IDENTITY="${1#*=}" ;;
         --no-codesign) DO_CODESIGN="no" ;;
         --help)
-            echo "Usage: $0 [--with-qpdf] [--qpdf-version=VER] [--use-replay|--no-replay] [--pdfutil-repo=PATH] [--skip-build] [--identity=CERT] [--no-codesign]"
+            echo "Usage: $0 [--with-qpdf] [--qpdf-version=VER] [--zlib-version=VER] [--jpeg-version=VER] [--openssl-version=VER] [--use-replay|--no-replay] [--pdfutil-repo=PATH] [--skip-build] [--identity=CERT] [--no-codesign]"
             echo
             echo "  --with-qpdf          rebuild the static qpdf via qpdf/build-qpdf-static.sh and embed it"
             echo "                       (slow; auto-enabled when no qpdf is embedded yet)"
             echo "  --qpdf-version=VER   build a specific qpdf version (implies --with-qpdf; default: latest stable)"
+            echo "  --zlib-version=VER, --jpeg-version=VER, --openssl-version=VER"
+            echo "                       link these versions into qpdf (imply --with-qpdf; default: latest stable)"
             echo "  --use-replay         build qpdf through replay, installing it into qpdf/tools if missing"
             echo "  --no-replay          build qpdf sequentially even when replay is installed"
             echo "                       (default: replay when installed, so unchanged steps are skipped)"
@@ -171,6 +175,7 @@ if [ "$DO_QPDF" = "yes" ]; then
     fi
     _qpdf_args=("--arch=$_qpdf_arch")
     [ -n "$QPDF_VERSION" ] && _qpdf_args+=("--qpdf-version=$QPDF_VERSION")
+    _qpdf_args+=("${QPDF_LIBRARY_ARGS[@]+"${QPDF_LIBRARY_ARGS[@]}"}")
     [ -n "$QPDF_ENGINE_ARG" ] && _qpdf_args+=("$QPDF_ENGINE_ARG")
     # The build tree is kept between runs: each dependency builds in its own
     # folder per architecture, so a re-run over an earlier tree is safe, and when
