@@ -6,13 +6,12 @@
     "style": "balanced",
     "frame": {
       "minWidth": 820,
-      "minHeight": 780,
-      "idealHeight": 800
+      "minHeight": 660,
+      "idealHeight": 700
     },
     "frame:linux": {
       "minWidth": 860,
-      "minHeight": 880,
-      "idealHeight": 900
+      "idealHeight": 760
     },
     "padding": {
       "top": 4
@@ -494,33 +493,14 @@
                         "type": "SecureField",
                         "id": 110,
                         "properties": {
-                          "prompt": "required to open the PDF"
-                        }
-                      }
-                    ]
-                  },
-                  {
-                    "type": "HStack",
-                    "properties": {
-                      "spacing": 8
-                    },
-                    "children": [
-                      {
-                        "type": "Text",
-                        "properties": {
-                          "text": "Confirm",
-                          "foregroundStyle": "secondary",
-                          "frame": {
-                            "width": 120,
-                            "alignment": "trailing"
-                          }
+                          "prompt": "to open the PDF"
                         }
                       },
                       {
                         "type": "SecureField",
                         "id": 117,
                         "properties": {
-                          "prompt": "type the user password again"
+                          "prompt": "confirm"
                         }
                       }
                     ]
@@ -545,33 +525,14 @@
                         "type": "SecureField",
                         "id": 111,
                         "properties": {
-                          "prompt": "full access (defaults to user password)"
-                        }
-                      }
-                    ]
-                  },
-                  {
-                    "type": "HStack",
-                    "properties": {
-                      "spacing": 8
-                    },
-                    "children": [
-                      {
-                        "type": "Text",
-                        "properties": {
-                          "text": "Confirm",
-                          "foregroundStyle": "secondary",
-                          "frame": {
-                            "width": 120,
-                            "alignment": "trailing"
-                          }
+                          "prompt": "for full access"
                         }
                       },
                       {
                         "type": "SecureField",
                         "id": 119,
                         "properties": {
-                          "prompt": "type the owner password again"
+                          "prompt": "confirm"
                         }
                       }
                     ]
@@ -579,12 +540,13 @@
                   {
                     "type": "Text",
                     "properties": {
-                      "text": "ASCII only, 127 characters at most. 128-bit and 40-bit store just the first 32.",
+                      "text": "Without an owner password, the user password gives full access. ASCII only, 127 characters at most. 128-bit and 40-bit store just the first 32.",
                       "foregroundStyle": "secondary",
                       "font": "caption",
                       "multilineTextAlignment": "leading",
                       "frame": {
-                        "alignment": "leading"
+                        "minHeight": 28,
+                        "alignment": "topLeading"
                       }
                     }
                   },
@@ -632,7 +594,8 @@
                       "font": "caption",
                       "multilineTextAlignment": "leading",
                       "frame": {
-                        "alignment": "leading"
+                        "minHeight": 28,
+                        "alignment": "topLeading"
                       }
                     }
                   },
@@ -648,48 +611,66 @@
                     }
                   },
                   {
-                    "type": "Toggle",
-                    "id": 113,
+                    "type": "HStack",
                     "properties": {
-                      "title": "Print",
-                      "isOn": true,
-                      "style": "checkbox"
-                    }
-                  },
-                  {
-                    "type": "Toggle",
-                    "id": 114,
-                    "properties": {
-                      "title": "Modify the document",
-                      "style": "checkbox"
-                    }
-                  },
-                  {
-                    "type": "Toggle",
-                    "id": 115,
-                    "properties": {
-                      "title": "Copy / extract content",
-                      "isOn": true,
-                      "style": "checkbox"
-                    }
-                  },
-                  {
-                    "type": "Toggle",
-                    "id": 116,
-                    "properties": {
-                      "title": "Annotate and fill forms",
-                      "isOn": true,
-                      "style": "checkbox"
-                    }
-                  },
-                  {
-                    "type": "Divider",
-                    "properties": {
-                      "opacity": 0,
-                      "frame": {
-                        "height": 0
+                      "spacing": 24,
+                      "alignment": "top"
+                    },
+                    "children": [
+                      {
+                        "type": "VStack",
+                        "properties": {
+                          "spacing": 12,
+                          "alignment": "leading"
+                        },
+                        "children": [
+                          {
+                            "type": "Toggle",
+                            "id": 113,
+                            "properties": {
+                              "title": "Print",
+                              "isOn": true,
+                              "style": "checkbox"
+                            }
+                          },
+                          {
+                            "type": "Toggle",
+                            "id": 115,
+                            "properties": {
+                              "title": "Copy / extract content",
+                              "isOn": true,
+                              "style": "checkbox"
+                            }
+                          }
+                        ]
+                      },
+                      {
+                        "type": "VStack",
+                        "properties": {
+                          "spacing": 12,
+                          "alignment": "leading"
+                        },
+                        "children": [
+                          {
+                            "type": "Toggle",
+                            "id": 114,
+                            "properties": {
+                              "title": "Modify the document",
+                              "style": "checkbox"
+                            }
+                          },
+                          {
+                            "type": "Toggle",
+                            "id": 116,
+                            "properties": {
+                              "title": "Annotate and fill forms",
+                              "isOn": true,
+                              "style": "checkbox"
+                            }
+                          }
+                        ]
                       }
-                    }
+                    ]
                   }
                 ]
               }
@@ -1314,7 +1295,7 @@
           "frame": {
             "minWidth": 440,
             "maxWidth": 99999,
-            "minHeight": 140,
+            "minHeight": 120,
             "maxHeight": 99999
           }
         },
@@ -1330,7 +1311,7 @@
               },
               "scrollContentBackground": "hidden",
               "frame": {
-                "minHeight": 120,
+                "minHeight": 100,
                 "maxWidth": 99999,
                 "maxHeight": 99999
               }
