@@ -19,6 +19,11 @@
 #     when replay is not installed, or with --no-replay.
 # Every playlist step re-invokes this script with an internal --task=<phase>,
 # so both engines call the very same functions.
+#
+# qpdf is patched: patches/*.patch carry fixes QuickPDF needs that no qpdf
+# release has yet, applied in name order to the extracted source. A patch that
+# does not apply exactly, or whose change the qpdf version already contains,
+# stops the build (see _qpdf_patch_failed).
 # ================================================
 
 SCRIPT_DIR="$(CDPATH= cd -P -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -35,6 +40,8 @@ OPENSSL_VERSION="auto"
 QPDF_VERSION="auto"
 NASM_VERSION="auto"
 ARCH="$(plat_default_arch)"
+QPDF_PATCHES=1              # --no-patches: build stock qpdf
+PATCHES_DIR="$SCRIPT_DIR/patches"
 
 # Engine: auto (replay when installed, else sequential), replay, sequential.
 ENGINE="auto"
@@ -65,6 +72,8 @@ Options:
   --qpdf-version=VERSION       qpdf version (default: auto-detect latest stable)
   --nasm-version=VERSION       NASM version for x86_64 SIMD (default: auto-detect latest stable)
   --glibc-floor=VERSION        Linux only: newest glibc the binary may need (default: 2.41, Debian 13)
+  --no-patches                 Build stock qpdf, without the fixes in patches/ (QuickPDF needs them:
+                               without them scanned pages are not recompressed)
   --help                       Show this help message
 
 Build engine (default: replay when replay $REPLAY_MIN_VERSION or newer is installed, else sequential):
@@ -102,6 +111,7 @@ while [[ $# -gt 0 ]]; do
     --qpdf-version=*)   QPDF_VERSION="${1#*=}" ;;
     --nasm-version=*)   NASM_VERSION="${1#*=}" ;;
     --glibc-floor=*)    plat_glibc_floor_option "${1#*=}" || exit 1 ;;
+    --no-patches)       QPDF_PATCHES=0 ;;
     --use-replay)       ENGINE="replay" ;;
     --no-replay)        ENGINE="sequential" ;;
     --replay-dry-run)   REPLAY_DRY_RUN=1 ;;
@@ -569,7 +579,138 @@ _unpack() { # <tarball> <marker> <label>
 unpack_zlib()    { _unpack "$(zlib_tarball)"    "$(zlib_src)/configure"         zlib; }
 unpack_jpeg()    { _unpack "$(jpeg_tarball)"    "$(jpeg_src)/CMakeLists.txt"    libjpeg-turbo; }
 unpack_openssl() { _unpack "$(openssl_tarball)" "$(openssl_src)/Configure"      OpenSSL; }
-unpack_qpdf()    { _unpack "$(qpdf_tarball)"    "$(qpdf_src)/CMakeLists.txt"    qpdf; }
+
+# ===================== QPDF PATCHES =====================
+# The patches applied to the qpdf source, one path per line, in name order;
+# none with --no-patches.
+qpdf_patches() {
+  [[ $QPDF_PATCHES -eq 1 ]] || return 0
+  local _patch
+  for _patch in "$PATCHES_DIR"/*.patch; do
+    [[ -f "$_patch" ]] && echo "$_patch"
+  done
+  return 0
+}
+
+# Written into the qpdf source after the patches applied, naming each patch and
+# its checksum. A tree whose stamp differs from what this run would write (a
+# patch added, removed or edited, --no-patches given or dropped, or a tree from
+# before patching) is extracted again. Also a declared output of the unpack
+# step and an input of the build step, so under replay a patch change rebuilds
+# qpdf even though CMakeLists.txt, the other output, stays the same.
+qpdf_patch_stamp() { echo "$(qpdf_src)/quickpdf-patches.stamp"; }
+
+_qpdf_patch_record() { # -> the stamp text this run expects
+  if [[ $QPDF_PATCHES -eq 0 ]]; then
+    echo "stock qpdf (--no-patches)"
+    return 0
+  fi
+  local _patches="$(qpdf_patches)"
+  if [[ -z "$_patches" ]]; then
+    echo "stock qpdf (no patches)"
+    return 0
+  fi
+  local _patch
+  local _sum
+  while IFS= read -r _patch; do
+    _sum="$(/usr/bin/cksum < "$_patch")"
+    if [[ $? -ne 0 || -z "$_sum" ]]; then
+      echo "cannot read $_patch" >&2
+      return 1
+    fi
+    echo "$(/usr/bin/basename -- "$_patch") $_sum"
+  done <<< "$_patches"
+  return 0
+}
+
+# Stops the build: a qpdf without the fixes QuickPDF relies on must not be
+# produced by accident, and a patch applied where the code has changed could
+# compile and still do the wrong thing.
+_qpdf_patch_failed() { # <patch> <what happened> <what to do>
+  echo ""
+  echo "################################################################"
+  echo "❌ QPDF PATCH FAILED: $(/usr/bin/basename -- "$1")"
+  echo "################################################################"
+  echo "$2"
+  echo ""
+  echo "$3"
+  echo ""
+  echo "To build stock qpdf knowingly, without the fixes, pass --no-patches."
+  echo "################################################################"
+  exit 1
+}
+
+# Applies every patch to the freshly extracted source <src>, in name order.
+# Exact context only (-F 0): a hunk may have moved (an offset), but the lines
+# around it must be unchanged. -f answers no questions and never guesses that a
+# patch is reversed. Each patch is first tried in reverse: if that applies, this
+# qpdf already has the change. Applying it forward anyway can still succeed and
+# insert the code a second time, since an insertion's surrounding lines often
+# match again right after the inserted block.
+_apply_qpdf_patches() { # <src>
+  local _src="$1"
+  local _patches="$(qpdf_patches)"
+  if [[ -z "$_patches" ]]; then
+    if [[ $QPDF_PATCHES -eq 0 ]]; then
+      echo "   ⚠️  --no-patches: building stock qpdf, without the fixes in $PATCHES_DIR"
+    else
+      echo "   ⚠️  No patches in $PATCHES_DIR: building stock qpdf"
+    fi
+    return 0
+  fi
+  if [[ ! -x /usr/bin/patch ]]; then
+    fail "/usr/bin/patch not found; it applies the qpdf fixes in $PATCHES_DIR (Debian/Ubuntu: apt install patch; Fedora: dnf install patch)"
+  fi
+  local _patch
+  local _out
+  local _status
+  while IFS= read -r _patch; do
+    /usr/bin/patch -d "$_src" -p1 -F 0 -f --no-backup-if-mismatch -R --dry-run -s \
+                   -i "$_patch" < /dev/null > /dev/null 2>&1
+    if [[ $? -eq 0 ]]; then
+      _qpdf_patch_failed "$_patch" \
+        "qpdf $QPDF_VERSION already contains this change." \
+        "Delete $_patch and build again."
+    fi
+    # PATCH_VERBOSE makes Apple's patch report offsets, which GNU patch always does.
+    _out="$(PATCH_VERBOSE=1 /usr/bin/patch -d "$_src" -p1 -F 0 -f --no-backup-if-mismatch -i "$_patch" < /dev/null 2>&1)"
+    _status=$?
+    if [[ $_status -ne 0 ]]; then
+      # Without the echo of the patch's header that verbose mode prints first.
+      printf '%s\n' "$_out" | /usr/bin/sed -e '/^|/d' -e '/^Hmm\.\.\./d' -e '/^The text leading up to this was:$/d' \
+                                           -e '/^-*$/d' -e 's/^/   /'
+      _qpdf_patch_failed "$_patch" \
+        "It does not apply exactly to qpdf $QPDF_VERSION: the code it changes is different in this version. The partly patched source stays in $_src for inspection, with the rejected parts in *.rej files; the next build extracts it again." \
+        "Make the same fix in the new qpdf code and regenerate the patch, or build the qpdf version the patch was made for (its header names it) with --qpdf-version."
+    fi
+    echo "   Applied $(/usr/bin/basename -- "$_patch")"
+    # A hunk found at another line than the patch says is fine (exact context),
+    # but worth seeing: it is the first sign of qpdf changing around the fix.
+    printf '%s\n' "$_out" | /usr/bin/grep -i 'offset' | /usr/bin/sed 's/^/      /'
+  done <<< "$_patches"
+}
+
+# Extracts qpdf and applies the patches, unless the tree there was patched
+# exactly as this run would patch it.
+unpack_qpdf() {
+  local _src="$(qpdf_src)"
+  local _stamp="$(qpdf_patch_stamp)"
+  local _record
+  _record="$(_qpdf_patch_record)"
+  [[ $? -eq 0 ]] || fail "Cannot read the qpdf patches in $PATCHES_DIR"
+  if [[ -f "$_src/CMakeLists.txt" && -f "$_stamp" ]]; then
+    local _have="$(/bin/cat "$_stamp")"
+    [[ "$_have" == "$_record" ]] && return 0
+  fi
+  if [[ -e "$_src" ]]; then
+    echo "   The qpdf source in $_src is not patched as this build asks; extracting it again"
+    /bin/rm -rf "$_src"
+    [[ -e "$_src" ]] && fail "Cannot remove $_src"
+  fi
+  _unpack "$(qpdf_tarball)" "$_src/CMakeLists.txt" qpdf
+  _apply_qpdf_patches "$_src"
+  printf '%s\n' "$_record" > "$_stamp" || fail "Cannot write $_stamp"
+}
 
 # Merges each named static library of every slice into $DEPS_PREFIX/<dep>/lib,
 # and takes the headers from the first slice (they do not differ by slice).
@@ -855,6 +996,12 @@ if [[ $? -ne 0 || ! -s "$SMOKE_PDF" ]]; then
     echo "ERROR: could not write the smoke-test fixture $SMOKE_PDF"
     exit 1
 fi
+SMOKE_PATCH_PDF="$SMOKE_TMP/patch-images.pdf"
+_write_patch_fixture "$SMOKE_PATCH_PDF"
+if [[ $? -ne 0 || ! -s "$SMOKE_PATCH_PDF" ]]; then
+    echo "ERROR: could not write the smoke-test fixture $SMOKE_PATCH_PDF"
+    exit 1
+fi
 
 # Runs _pdf_suite once for every slice this host can execute (macOS: under
 # Rosetta for an x86_64 slice on Apple silicon).
@@ -952,6 +1099,97 @@ _pdf_suite() {
         echo "  ❌ Page count mismatch$_label: original=$_orig_pages decrypted=$_dec_pages"
         ((_fail++))
     fi
+
+    # --- The fixes in patches/ are in this binary ---
+    # Stock qpdf 12.4.4 says "can't optimize images with this colorspace" for
+    # /Im1 and recompresses /Im2. Run even when patches/ is empty, so a fix
+    # dropped by mistake fails here, while one dropped because qpdf took it
+    # passes.
+    if [[ $QPDF_PATCHES -eq 1 ]]; then
+        _check "Patch fixture PDF is valid$_label" "$@" "$QPDF_BIN" --check "$SMOKE_PATCH_PDF"
+        local _oi
+        _oi="$("$@" "$QPDF_BIN" --verbose --optimize-images --oi-min-width=0 --oi-min-height=0 \
+               --oi-min-area=0 "$SMOKE_PATCH_PDF" "$_d/optimized.pdf" 2>&1)"
+        local _oi_status=$?
+        _expect_output "ICCBased image recompressed (0002-iccbased-images.patch)$_label" \
+                       "$_oi_status" "$_oi" "/Im1 on page 1: optimizing image reduces size"
+        _expect_output "Color key masked image left alone (0001-color-key-mask.patch)$_label" \
+                       "$_oi_status" "$_oi" "/Im2 on page 1: not optimizing because image uses color key masking"
+    else
+        echo "  ⚠️  Patch checks skipped: --no-patches$_label"
+    fi
+}
+
+# Passes when the command exited 0 and its output contains <text>.
+_expect_output() { # <description> <status> <output> <text>
+    if [[ "$2" == "0" && "$3" == *"$4"* ]]; then
+        echo "  ✅ $1"
+        ((_pass++))
+    else
+        echo "  ❌ $1 (exit $2; expected \"$4\")"
+        if [[ -n "$3" ]]; then
+            printf '%s\n' "$3" | /usr/bin/head -5 | /usr/bin/sed 's/^/      /'
+        fi
+        ((_fail++))
+    fi
+}
+
+# A one-page PDF with two 32x32 images, one for each patch: /Im1 is in an
+# ICCBased RGB color space (stock qpdf skips it, the ICCBased patch recompresses
+# it), /Im2 uses color key masking (stock qpdf recompresses it, which breaks the
+# mask; the color key patch skips it). The samples are ASCIIHex-encoded, twice
+# their raw size, so a JPEG of them is always smaller and qpdf keeps it. The ICC
+# profile is a placeholder: qpdf reads only its /N. Written one object at a
+# time, recording each one's byte offset for the cross-reference table, so
+# --check finds nothing to complain about.
+_write_patch_fixture() { # <file>
+  local _file="$1"
+  local _hex="$(printf '%6144s' '' | /usr/bin/tr ' ' '8')>"
+  local _content="q 100 0 0 100 30 50 cm /Im1 Do Q q 100 0 0 100 170 50 cm /Im2 Do Q"
+  local _icc="placeholder"
+  local _image="/Type /XObject /Subtype /Image /Width 32 /Height 32 /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length ${#_hex}"
+  local _objects=(
+    "<< /Type /Catalog /Pages 2 0 R >>"
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /XObject << /Im1 5 0 R /Im2 6 0 R >> >> /Contents 4 0 R >>"
+    "<< /Length ${#_content} >>
+stream
+$_content
+endstream"
+    "<< $_image /ColorSpace [/ICCBased 7 0 R] >>
+stream
+$_hex
+endstream"
+    "<< $_image /ColorSpace /DeviceRGB /Mask [0 0 0 0 0 0] >>
+stream
+$_hex
+endstream"
+    "<< /N 3 /Length ${#_icc} >>
+stream
+$_icc
+endstream"
+  )
+  local _count=$(( ${#_objects[@]} + 1 ))
+  printf '%%PDF-1.4\n' > "$_file" || return 1
+  local _offsets=()
+  local _i
+  local _size
+  for (( _i = 0; _i < ${#_objects[@]}; _i++ )); do
+    _size="$(plat_file_size "$_file")"
+    [[ "$_size" =~ ^[0-9]+$ ]] || return 1
+    _offsets+=("$_size")
+    printf '%d 0 obj\n%s\nendobj\n' $(( _i + 1 )) "${_objects[_i]}" >> "$_file" || return 1
+  done
+  local _xref="$(plat_file_size "$_file")"
+  [[ "$_xref" =~ ^[0-9]+$ ]] || return 1
+  {
+    printf 'xref\n0 %d\n0000000000 65535 f \n' "$_count"
+    for _size in "${_offsets[@]}"; do
+      printf '%010d 00000 n \n' "$_size"
+    done
+    printf 'trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n' "$_count" "$_xref"
+  } >> "$_file" || return 1
+  return 0
 }
 
 # ===================== FINAL REPORT =====================
@@ -1091,6 +1329,12 @@ set_task_arguments() { # <task> [<slice>]
     fetch_openssl|unpack_openssl|build_openssl) TASK_ARGS+=("--openssl-version=$OPENSSL_VERSION") ;;
     fetch_qpdf|unpack_qpdf|build_qpdf|verify)   TASK_ARGS+=("--qpdf-version=$QPDF_VERSION") ;;
   esac
+  # The unpack step patches, and verify checks that the fixes are in the binary.
+  if [[ $QPDF_PATCHES -eq 0 ]]; then
+    case "$_task" in
+      unpack_qpdf|verify) TASK_ARGS+=("--no-patches") ;;
+    esac
+  fi
   if [[ "$_task" == "build_jpeg" && "$2" == "x86_64" && -n "$NASM_BIN" ]]; then
     TASK_ARGS+=("--nasm-bin=$NASM_BIN")
   fi
@@ -1203,9 +1447,17 @@ generate_playlist() { # <playlist file>
   fi
 
   add_step fetch_qpdf  "" --outputs "$(qpdf_tarball)"
-  add_step unpack_qpdf "" --inputs "$(qpdf_tarball)" --outputs "$(qpdf_src)/CMakeLists.txt"
+  # Each patch is an input of the unpack step, which writes the patch stamp; the
+  # stamp is an input of the build, so a patch change rebuilds qpdf.
+  local _patch_inputs=()
+  local _patch
+  while IFS= read -r _patch; do
+    [[ -n "$_patch" ]] && _patch_inputs+=("$_patch")
+  done <<< "$(qpdf_patches)"
+  add_step unpack_qpdf "" --inputs "$(qpdf_tarball)" ${_patch_inputs[@]+"${_patch_inputs[@]}"} \
+                          --outputs "$(qpdf_src)/CMakeLists.txt" "$(qpdf_patch_stamp)"
   add_step build_qpdf  "" \
-    --inputs "$(qpdf_src)/CMakeLists.txt" ${_tc[@]+"${_tc[@]}"} \
+    --inputs "$(qpdf_src)/CMakeLists.txt" "$(qpdf_patch_stamp)" ${_tc[@]+"${_tc[@]}"} \
              "$DEPS_PREFIX/zlib/lib/libz.a" "$DEPS_PREFIX/zlib/include" \
              "$DEPS_PREFIX/jpeg/lib/libjpeg.a" "$DEPS_PREFIX/jpeg/include" \
              "$DEPS_PREFIX/openssl/lib/libcrypto.a" "$DEPS_PREFIX/openssl/include" \

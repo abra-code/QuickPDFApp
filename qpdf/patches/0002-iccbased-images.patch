@@ -1,0 +1,38 @@
+Optimize images in ICCBased color spaces
+
+Scanners commonly tag images with an embedded ICC profile, so --optimize-images skipped most scanned pages with "can't optimize images with this colorspace". Treat an ICCBased color space with 1, 3, or 4 components like DeviceGray, DeviceRGB, or DeviceCMYK. The samples are compressed unchanged and the image keeps its color space, so no color conversion takes place.
+
+Applies on top of 0001-color-key-mask.patch. Made for qpdf 12.4.4, which does not have this fix. When a qpdf release includes it, the build stops and asks to delete this file.
+---
+diff --git a/libqpdf/QPDFJob.cc b/libqpdf/QPDFJob.cc
+index 21314bf2..76383c4b 100644
+--- a/libqpdf/QPDFJob.cc
++++ b/libqpdf/QPDFJob.cc
+@@ -167,15 +167,24 @@ ImageOptimizer::makePipeline(std::string const& description, Pipeline* next)
+         h = real_to_dimension(h_obj.getNumericValue());
+     }
+     std::string colorspace = (colorspace_obj.isName() ? colorspace_obj.getName() : std::string());
++    // Treat an ICCBased color space like the device color space with the same number of
++    // components. The samples are compressed unchanged and the image keeps its color space, so no
++    // color conversion takes place.
++    Integer icc_components;
++    if (Array icc = colorspace_obj; icc.size() == 2 && Name(icc[0]) == "/ICCBased") {
++        if (Stream profile = icc[1]) {
++            icc_components = profile.getDict()["/N"];
++        }
++    }
+     int components = 0;
+     J_COLOR_SPACE cs = JCS_UNKNOWN;
+-    if (colorspace == "/DeviceRGB") {
++    if (colorspace == "/DeviceRGB" || icc_components == 3) {
+         components = 3;
+         cs = JCS_RGB;
+-    } else if (colorspace == "/DeviceGray") {
++    } else if (colorspace == "/DeviceGray" || icc_components == 1) {
+         components = 1;
+         cs = JCS_GRAYSCALE;
+-    } else if (colorspace == "/DeviceCMYK") {
++    } else if (colorspace == "/DeviceCMYK" || icc_components == 4) {
+         components = 4;
+         cs = JCS_CMYK;
+     } else {

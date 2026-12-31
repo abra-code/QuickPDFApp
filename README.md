@@ -46,6 +46,8 @@ Most operations are 1-in / 1-out transforms applied to every file in the list, w
 
 qpdf performs excellent lossless structural optimization, but it cannot downsample images and silently skips images in ICC or JPEG (DCTDecode) colorspaces — exactly the images that dominate scanned documents. As a result, plain qpdf optimization often leaves a scanned PDF unchanged.
 
+The qpdf that QuickPDF builds carries two fixes, kept in [`qpdf/patches/`](qpdf/patches/) until a qpdf release includes them. It recompresses images in ICC color spaces, which most scanners use. It also leaves alone images whose transparent pixels are marked by exact color values (color key masking), since recompression would damage them. It still cannot downsample images, and it does not recompress images that are already JPEG.
+
 QuickPDF fills that gap with a bundled helper, **pdfutil**, whose `reduce` verb recompresses and downsamples images through the macOS Quartz image filter (the same engine behind Preview's "Reduce File Size"), regardless of colorspace. When "Recompress images" is enabled, Optimize runs a two-stage pipeline: `pdfutil reduce` handles the images, then qpdf does the structural pass.
 
 - **JPEG quality** (default 85) controls image re-encoding.
@@ -69,7 +71,7 @@ The bundled binaries are not committed to the repository (`Contents/Helpers/` is
 ./update_quickpdf.sh --with-qpdf     # also rebuild the static qpdf from source
 ```
 
-pdfutil is built from a sibling `../pdfutil` checkout (the script offers to clone it if missing) with its own `build.sh` (plain `swiftc`, system frameworks only). qpdf is built statically — no dylib dependencies — by the vendored wrapper in [`qpdf/`](qpdf/), which downloads and compiles zlib, libjpeg-turbo, OpenSSL, and qpdf itself. The qpdf build is opt-in via `--with-qpdf` (slow) but auto-enabled on a fresh checkout when no qpdf is embedded yet. See `./update_quickpdf.sh --help` for all options.
+pdfutil is built from a sibling `../pdfutil` checkout (the script offers to clone it if missing) with its own `build.sh` (plain `swiftc`, system frameworks only). qpdf is built statically — no dylib dependencies — by the vendored wrapper in [`qpdf/`](qpdf/), which downloads and compiles zlib, libjpeg-turbo, OpenSSL, and qpdf itself. It applies the fixes in [`qpdf/patches/`](qpdf/patches/) to the qpdf source and stops if one no longer applies exactly, which tells you that a newer qpdf has changed that code or already includes the fix. The qpdf build is opt-in via `--with-qpdf` (slow) but auto-enabled on a fresh checkout when no qpdf is embedded yet. See `./update_quickpdf.sh --help` for all options.
 
 ---
 
@@ -77,7 +79,7 @@ pdfutil is built from a sibling `../pdfutil` checkout (the script offers to clon
 
 The same applet runs on Linux, with these differences:
 
-- **No pdfutil.** pdfutil is built on Apple's PDFKit and Quartz, so the Linux bundle has only qpdf. With "Recompress images" on, Optimize gives the images to qpdf's own image optimizer (`--optimize-images` at the chosen JPEG quality). It keeps the document's structure, so Optimize never asks about lost outlines or form fields there.
+- **No pdfutil.** pdfutil is built on Apple's PDFKit and Quartz, so the Linux bundle has only qpdf. With "Recompress images" on, Optimize gives the images to qpdf's own image optimizer (`--optimize-images` at the chosen JPEG quality), which, with the ICC fix above, recompresses most scanned pages. It keeps the document's structure, so Optimize never asks about lost outlines or form fields there.
 - **No downsampling.** qpdf cannot downsample images, so the Linux window leaves out the "Downsample images over N DPI" row.
 - **Preview** opens the file in the desktop's default PDF viewer instead of a Quick Look window, and **Show in folder** opens the file manager.
 
@@ -87,7 +89,7 @@ To build it on a Linux machine:
 ./update_quickpdf.sh                 # builds the static qpdf for this machine (no pdfutil, no signing)
 ```
 
-Then build the applet with AppletBuilder on that machine, which adds the Linux executable (`Contents/Linux`). The qpdf build needs a C and C++ compiler, cmake, make, perl and curl; it links zlib, libjpeg-turbo and OpenSSL statically and checks that the binary needs glibc 2.41 (Debian 13) or older.
+Then build the applet with AppletBuilder on that machine, which adds the Linux executable (`Contents/Linux`). The qpdf build needs a C and C++ compiler, cmake, make, patch, perl and curl; it links zlib, libjpeg-turbo and OpenSSL statically and checks that the binary needs glibc 2.41 (Debian 13) or older.
 
 The test suite (`Tests/`) runs on macOS: it uses pdfutil and generates its fixtures with Quartz. The Linux branches of the library are covered there by forcing them (`50-library.test.sh`, "on Linux the image stage is qpdf's alone").
 
