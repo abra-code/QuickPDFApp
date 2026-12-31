@@ -133,10 +133,10 @@ jobs:
           path: workflow
           persist-credentials: false
 
-      # The compilers, cmake, make, perl (OpenSSL's build) and nasm (libjpeg-turbo's, on x86_64) for qpdf,
+      # The compilers, cmake, make, perl (OpenSSL's build), nasm (libjpeg-turbo's, on x86_64) and patch (the fixes in qpdf/patches) for qpdf,
       # the rest for the archives and the scripts
       - name: Install the tools
-        run: /bin/bash workflow/.github/scripts/install-packages.sh ca-certificates curl tar gzip gawk python3 gcc g++ binutils cmake make perl nasm
+        run: /bin/bash workflow/.github/scripts/install-packages.sh ca-certificates curl tar gzip gawk python3 gcc g++ binutils cmake make perl nasm patch
 
       - name: Check out QuickPDF
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -1,0 +1,28 @@
+Don't optimize images that use color key masking
+
+A /Mask array marks pixels transparent by exact sample values. JPEG compression changes sample values, so --optimize-images made some pixels transparent and others opaque. Skip such images, with a verbose message, as for other images that can't be optimized.
+
+Made for qpdf 12.4.4, which does not have this fix. When a qpdf release includes it, the build stops and asks to delete this file.
+---
+diff --git a/libqpdf/QPDFJob.cc b/libqpdf/QPDFJob.cc
+index c1fe9b90..21314bf2 100644
+--- a/libqpdf/QPDFJob.cc
++++ b/libqpdf/QPDFJob.cc
+@@ -134,6 +134,17 @@ ImageOptimizer::makePipeline(std::string const& description, Pipeline* next)
+         }
+         return {};
+     }
++    // A /Mask array selects transparent pixels by exact sample values, which lossy compression
++    // doesn't preserve.
++    if (Array(dict["/Mask"])) {
++        if (!description.empty()) {
++            o.doIfVerbose([&](Pipeline& v, std::string const& prefix) {
++                v << prefix << ": " << description
++                  << ": not optimizing because image uses color key masking\n";
++            });
++        }
++        return {};
++    }
+     // Files have been seen in the wild whose width and height are floating point, which is goofy,
+     // but we can deal with it. Converting an out-of-range double to an integer is undefined, so
+     // treat such values as 0, which is what getUIntValueAsUInt returns for out-of-range integers.
