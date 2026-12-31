@@ -60,6 +60,24 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>1.1.0</string>
+	<key>CommandAppletLinuxDependencies</key>
+	<array>
+		<dict>
+			<key>library</key>
+			<string>libwebkitgtk-6.0.so.4</string>
+			<key>optional</key>
+			<true/>
+			<key>packages</key>
+			<dict>
+				<key>debian</key>
+				<string>libwebkitgtk-6.0-4</string>
+				<key>fedora</key>
+				<string>webkitgtk6.0</string>
+			</dict>
+			<key>reason</key>
+			<string>Shows previews of PDF and HTML files</string>
+		</dict>
+	</array>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.6</string>
 	<key>NSAppTransportSecurity</key>
